@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Spatula Launcher
+Name[zh_CN]=铲铲启动器
+Name[zh]=铲铲启动器
+Exec=spatula-launcher
+Terminal=false
+Categories=Game;

@@ -1,0 +1,377 @@
+#include "runtime_setup.h"
+
+#include <curl/curl.h>
+#include <openssl/evp.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <fstream>
+#include <memory>
+#include <stdexcept>
+#include <system_error>
+#include <utility>
+
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/file.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char** environ;
+
+namespace spatula
+{
+namespace fs = std::filesystem;
+
+struct RuntimePackage
+{
+    const char* m_directory;
+    const char* m_extractedDirectory;
+    const char* m_partial;
+    const char* m_url;
+    const char* m_digest;
+    curl_off_t m_size;
+};
+
+static constexpr RuntimePackage g_packages[]{
+    { g_protonDirectory, g_protonDirectory, "GE-Proton11-10-x86_64.tar.gz.part",
+        "https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton11-10/GE-Proton11-10-x86_64.tar.gz",
+        "389d15b55dc30e5e7e4779eaa1c6195365a0055fb590db170505707aa95b3518c4c65e3888cfec2aea7be1ce218309557370724d2275520a7e76360a55bdfe95", 0 },
+    { g_steamRuntimeDirectory, "SteamLinuxRuntime_4", "SteamLinuxRuntime_4.tar.xz.4.0.20261209.273066.part",
+        "https://repo.steampowered.com/steamrt4/images/4.0.20261209.273066/SteamLinuxRuntime_4.tar.xz",
+        "137c4bbb3527de425518e404b9b188c88f07886fecc29504134f29e7f28ee0ef", 175324116 }
+};
+
+auto runtimeReady(const fs::path& root, const int& component) -> bool
+{
+    const auto directory = root / g_packages[component].m_directory;
+    const auto executable = directory / (component == 0 ? "proton" : "umu");
+    std::error_code error;
+    if (!fs::is_regular_file(executable, error) || access(executable.c_str(), X_OK) != 0)
+        return false;
+    if (component == 0)
+        return true;
+    if (!fs::is_regular_file(directory / ".installed.ok", error))
+        return false;
+    using Iterator = fs::directory_iterator;
+    for (auto entry = Iterator(directory, error); !error && entry != Iterator{}; entry.increment(error))
+        if (entry->path().filename().string().starts_with("steamrt4_platform_") && entry->is_directory(error))
+            return true;
+    return false;
+}
+
+struct DownloadContext
+{
+    const std::stop_token& m_stop;
+    const std::atomic_bool& m_pauseRequested;
+    std::mutex& m_mutex;
+    RuntimeProgress& m_progress;
+    curl_off_t m_offset;
+};
+
+static auto updateProgress(void* data, curl_off_t total, curl_off_t received, curl_off_t, curl_off_t) -> int
+{
+    auto& context = *static_cast<DownloadContext*>(data);
+    if (context.m_stop.stop_requested() || context.m_pauseRequested)
+        return 1;
+    if (total > 0)
+    {
+        const std::lock_guard lock(context.m_mutex);
+        const auto numerator = static_cast<double>(received) + context.m_offset;
+        context.m_progress.m_fraction = static_cast<float>(
+            std::clamp(numerator / (static_cast<double>(total) + context.m_offset), 0.0, 1.0));
+    }
+    return 0;
+}
+
+static auto writeDownload(char* data, std::size_t size, std::size_t count, void* output) -> std::size_t
+{
+    return std::fwrite(data, 1, size * count, static_cast<std::FILE*>(output));
+}
+
+static auto downloadOnce(const RuntimePackage& package, const fs::path& partial, DownloadContext& context) -> CURLcode
+{
+    std::error_code error;
+    const auto size = fs::file_size(partial, error);
+    if (error && error != std::errc::no_such_file_or_directory)
+        throw fs::filesystem_error("Read download size", partial, error);
+    context.m_offset = error ? 0 : static_cast<curl_off_t>(size);
+    if (package.m_size > 0 && context.m_offset >= package.m_size)
+        return CURLE_OK;
+
+    std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
+    const auto closeFile = [](std::FILE* file) -> void { std::fclose(file); };
+    std::unique_ptr<std::FILE, decltype(closeFile)> output(std::fopen(partial.c_str(), "ab"), closeFile);
+    if (!curl || !output)
+        throw std::runtime_error("Could not open download");
+
+    curl_easy_setopt(curl.get(), CURLOPT_URL, package.m_url);
+    curl_easy_setopt(curl.get(), CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS_STR, "https");
+    curl_easy_setopt(curl.get(), CURLOPT_REDIR_PROTOCOLS_STR, "https");
+    curl_easy_setopt(curl.get(), CURLOPT_FAILONERROR, 1L);
+    curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT, 15L);
+    curl_easy_setopt(curl.get(), CURLOPT_LOW_SPEED_LIMIT, 1L);
+    curl_easy_setopt(curl.get(), CURLOPT_LOW_SPEED_TIME, 30L);
+    curl_easy_setopt(curl.get(), CURLOPT_RESUME_FROM_LARGE, context.m_offset);
+    curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, writeDownload);
+    curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, output.get());
+    curl_easy_setopt(curl.get(), CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl.get(), CURLOPT_XFERINFOFUNCTION, updateProgress);
+    curl_easy_setopt(curl.get(), CURLOPT_XFERINFODATA, &context);
+
+    const auto result = curl_easy_perform(curl.get());
+    long responseCode = 0;
+    curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &responseCode);
+    if (responseCode == 416 && context.m_offset > 0)
+        return CURLE_OK;
+    if (std::fflush(output.get()) != 0)
+        return CURLE_WRITE_ERROR;
+    return result;
+}
+
+static auto verifyArchive(const fs::path& path, const RuntimePackage& package, const std::stop_token& stop) -> bool
+{
+    std::ifstream input(path, std::ios::binary);
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> digest(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    const auto* algorithm = package.m_size == 0 ? EVP_sha512() : EVP_sha256();
+    if (!input || !digest || EVP_DigestInit_ex(digest.get(), algorithm, nullptr) != 1)
+        throw std::runtime_error("Could not initialize archive verification");
+
+    std::array<char, 64 * 1024> buffer{};
+    while (!stop.stop_requested() && input)
+    {
+        input.read(buffer.data(), buffer.size());
+        if (EVP_DigestUpdate(digest.get(), buffer.data(), static_cast<std::size_t>(input.gcount())) != 1)
+            throw std::runtime_error("Could not calculate archive checksum");
+    }
+    if (stop.stop_requested())
+        return false;
+    if (!input.eof() || input.bad())
+        throw std::runtime_error("Could not read archive");
+
+    std::array<unsigned char, EVP_MAX_MD_SIZE> result{};
+    unsigned int length = 0;
+    if (EVP_DigestFinal_ex(digest.get(), result.data(), &length) != 1)
+        throw std::runtime_error("Could not finalize archive checksum");
+    constexpr char hex[] = "0123456789abcdef";
+    std::string actual;
+    actual.reserve(length * 2);
+    for (unsigned int i = 0; i < length; ++i)
+    {
+        actual += hex[result[i] >> 4];
+        actual += hex[result[i] & 15];
+    }
+    return actual == package.m_digest;
+}
+
+static auto extractArchive(const fs::path& archive, const fs::path& directory, const std::stop_token& stop) -> void
+{
+    const char* args[]{ "tar", "--extract", "--file", archive.c_str(), "--directory",
+        directory.c_str(), "--no-same-owner", nullptr };
+    pid_t child{};
+    const int error = posix_spawnp(&child, "tar", nullptr, nullptr, const_cast<char* const*>(args), environ);
+    if (error != 0)
+        throw std::system_error(error, std::generic_category(), "tar");
+    for (;;)
+    {
+        int status = 0;
+        const auto result = waitpid(child, &status, WNOHANG);
+        if (result == child)
+        {
+            if (!stop.stop_requested() && (!WIFEXITED(status) || WEXITSTATUS(status) != 0))
+                throw std::runtime_error("tar failed to extract archive");
+            return;
+        }
+        if (result < 0 && errno != EINTR)
+            throw std::system_error(errno, std::generic_category(), "waitpid");
+        if (stop.stop_requested())
+            kill(child, SIGKILL);
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+}
+
+struct TemporaryDirectory
+{
+    fs::path m_path;
+    ~TemporaryDirectory(void)
+    {
+        std::error_code error;
+        fs::remove_all(m_path, error);
+    }
+};
+
+struct RuntimeLock
+{
+    int m_fd{ -1 };
+    ~RuntimeLock(void)
+    {
+        if (m_fd >= 0)
+            close(m_fd);
+    }
+};
+
+RuntimeSetup::~RuntimeSetup(void)
+{
+    stop();
+}
+
+auto RuntimeSetup::active(void) const -> bool
+{
+    return m_worker.joinable();
+}
+
+auto RuntimeSetup::start(const fs::path& root) -> void
+{
+    m_progress = {};
+    m_pauseRequested = false;
+    m_worker = std::jthread([this, root](const std::stop_token& stop) -> void { prepare(stop, root); });
+}
+
+auto RuntimeSetup::stop(void) -> void
+{
+    if (m_worker.joinable())
+    {
+        m_worker.request_stop();
+        m_worker.join();
+    }
+}
+
+auto RuntimeSetup::setPaused(const bool& paused) -> void
+{
+    m_pauseRequested = paused;
+}
+
+auto RuntimeSetup::snapshot(void) -> RuntimeProgress
+{
+    const std::lock_guard lock(m_mutex);
+    return m_progress;
+}
+
+auto RuntimeSetup::prepare(const std::stop_token& stop, const fs::path& root) -> void
+{
+    const auto update = [&](const RuntimePhase& phase, const float& fraction) -> void
+    {
+        const std::lock_guard lock(m_mutex);
+        m_progress.m_phase = phase;
+        m_progress.m_fraction = fraction;
+    };
+    try
+    {
+        fs::create_directories(root / "umu");
+        RuntimeLock lock{ open((root / ".spatula-runtime.lock").c_str(), O_CREAT | O_CLOEXEC | O_RDWR, 0600) };
+        if (lock.m_fd < 0 || flock(lock.m_fd, LOCK_EX | LOCK_NB) != 0)
+            throw std::runtime_error("Runtime directory is busy or inaccessible");
+        static const auto curlStatus = curl_global_init(CURL_GLOBAL_DEFAULT);
+        if (curlStatus != CURLE_OK)
+            throw std::runtime_error(curl_easy_strerror(curlStatus));
+
+        for (int index = 0; index < 2 && !stop.stop_requested(); ++index)
+        {
+            if (runtimeReady(root, index))
+                continue;
+            {
+                const std::lock_guard guard(m_mutex);
+                m_progress.m_component = index;
+            }
+            const auto& package = g_packages[index];
+            const auto partial = root / package.m_partial;
+            DownloadContext download{ stop, m_pauseRequested, m_mutex, m_progress, 0 };
+            update(RuntimePhase::DOWNLOADING, -1.0f);
+            int attempts = 0;
+            for (;;)
+            {
+                const auto result = downloadOnce(package, partial, download);
+                if (stop.stop_requested())
+                    return;
+                if (result == CURLE_OK)
+                    break;
+                if (m_pauseRequested)
+                {
+                    {
+                        const std::lock_guard guard(m_mutex);
+                        m_progress.m_paused = true;
+                    }
+                    while (m_pauseRequested && !stop.stop_requested())
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    {
+                        const std::lock_guard guard(m_mutex);
+                        m_progress.m_paused = false;
+                    }
+                    if (stop.stop_requested())
+                        return;
+                    continue;
+                }
+                if (++attempts == 3 || result == CURLE_WRITE_ERROR || result == CURLE_RANGE_ERROR)
+                    throw std::runtime_error(curl_easy_strerror(result));
+            }
+
+            update(RuntimePhase::VERIFYING, 1.0f);
+            if (!verifyArchive(partial, package, stop))
+            {
+                if (!stop.stop_requested())
+                {
+                    fs::remove(partial);
+                    throw std::runtime_error("Archive checksum mismatch");
+                }
+                return;
+            }
+
+            update(RuntimePhase::EXTRACTING, 1.0f);
+            auto pattern = (root / ".spatula-extract.XXXXXX").string();
+            if (!mkdtemp(pattern.data()))
+                throw std::system_error(errno, std::generic_category(), "mkdtemp");
+            const TemporaryDirectory temporary{ pattern };
+            extractArchive(partial, temporary.m_path, stop);
+            if (stop.stop_requested())
+                return;
+            const auto extracted = temporary.m_path / package.m_extractedDirectory;
+            if (index == 0)
+            {
+                if (access((extracted / "proton").c_str(), X_OK) != 0)
+                    throw std::runtime_error("Proton executable is missing");
+            }
+            else
+            {
+                if (access((extracted / "_v2-entry-point").c_str(), X_OK) != 0 ||
+                    !fs::is_directory(extracted / "steamrt4_platform_4.0.20261209.273066"))
+                    throw std::runtime_error("Steam Runtime files are missing");
+                fs::create_symlink("_v2-entry-point", extracted / "umu");
+                std::ofstream marker(extracted / ".installed.ok");
+                marker << "ok\n";
+                marker.close();
+                if (!marker)
+                    throw std::runtime_error("Could not write Steam Runtime marker");
+            }
+
+            const auto destination = root / package.m_directory;
+            const auto previous = temporary.m_path / "previous";
+            if (fs::exists(fs::symlink_status(destination)))
+                fs::rename(destination, previous);
+            try
+            {
+                fs::rename(extracted, destination);
+            }
+            catch (...)
+            {
+                if (fs::exists(fs::symlink_status(previous)))
+                    fs::rename(previous, destination);
+                throw;
+            }
+            std::error_code error;
+            fs::remove(partial, error);
+        }
+    }
+    catch (const std::exception& error)
+    {
+        const std::lock_guard lock(m_mutex);
+        m_progress.m_phase = RuntimePhase::FAILED;
+        m_progress.m_error = error.what();
+    }
+    const std::lock_guard lock(m_mutex);
+    m_progress.m_done = true;
+}
+}
