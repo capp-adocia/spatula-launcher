@@ -1,0 +1,6 @@
+/main.cpp linguist-detectable
+/src/**/*.cpp linguist-detectable
+/src/**/*.h linguist-detectable
+/third_party/SDL3/** linguist-vendored
+/third_party/imgui/** linguist-vendored
+/tools/umu/** linguist-vendored
