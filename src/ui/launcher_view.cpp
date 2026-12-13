@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 #include "launcher_view.h"
 
 #include <imgui.h>
@@ -168,7 +169,7 @@ static auto drawUninstallTab(const Launcher& launcher, LauncherView& view,
 {
     if (ImGui::BeginTabItem(localizedLabel("tab.uninstall", "settings-uninstall").c_str()))
     {
-        ImGui::TextWrapped(g_localization.get("uninstall.description"));
+        ImGui::TextWrapped("%s", g_localization.get("uninstall.description"));
         ImGui::BeginDisabled(busy || !installed);
         if (ImGui::Button(g_localization.get("uninstall.game")))
             view.m_showUninstallGamePopup = true;
@@ -177,7 +178,7 @@ static auto drawUninstallTab(const Launcher& launcher, LauncherView& view,
         ImGui::Spacing();
         ImGui::Separator();
         ImGui::Spacing();
-        ImGui::TextWrapped(g_localization.get("runtime.uninstall_description"));
+        ImGui::TextWrapped("%s", g_localization.get("runtime.uninstall_description"));
         ImGui::BeginDisabled(busy);
         if (ImGui::Button(g_localization.get("runtime.uninstall_button")))
             view.m_showUninstallRuntimePopup = true;
@@ -191,7 +192,7 @@ static auto drawUninstallTab(const Launcher& launcher, LauncherView& view,
         ImGui::Spacing();
         ImGui::Separator();
         ImGui::Spacing();
-        ImGui::TextWrapped(g_localization.get("uninstall.manager"));
+        ImGui::TextWrapped("%s", g_localization.get("uninstall.manager"));
         ImGui::TextUnformatted("sudo apt remove spatula-launcher");
         if (ImGui::SmallButton(g_localization.get("uninstall.copy")))
             SDL_SetClipboardText("sudo apt remove spatula-launcher");
@@ -466,7 +467,9 @@ auto drawLauncher(Launcher& launcher, WindowState& state, LauncherView& view, SD
         ImGui::EndDisabled();
         ImGui::Spacing();
 
-        if (!launcher.m_status.empty())
+        if (launcher.m_process.stopping())
+            ImGui::TextUnformatted(g_localization.get("game.session_stopping"));
+        else if (!launcher.m_status.empty())
             ImGui::TextWrapped("%s", statusText(launcher).c_str());
         else
             ImGui::TextDisabled("%s", installed ? g_localization.get("game.ready") : g_localization.get("game.choose_installer"));
@@ -479,6 +482,7 @@ auto drawLauncher(Launcher& launcher, WindowState& state, LauncherView& view, SD
 
         ImGui::Spacing();
         const bool downloading = launcher.m_runtimePhase == RuntimePhase::DOWNLOADING;
+        const bool canStop = launcher.m_process.active() && !launcher.m_process.stopping();
         const char* component = g_localization.get(
             launcher.m_runtimeComponent == 0 ? "runtime.proton" : "runtime.steam");
         std::string action = installed ? g_localization.get("game.start") : installing ? g_localization.get("game.install") : g_localization.get("game.choose_package");
@@ -497,6 +501,9 @@ auto drawLauncher(Launcher& launcher, WindowState& state, LauncherView& view, SD
         else if (launcher.m_runtimePhase == RuntimePhase::FAILED)
             action = formatLocalizedText("action.retry", action.c_str());
 
+        if (launcher.m_process.active())
+            action = g_localization.get(canStop ? "game.stop_session" : "game.session_stopping");
+
         const float buttonWidth = std::max(190.0f * scale,
             ImGui::CalcTextSize(action.c_str()).x + ImGui::GetStyle().FramePadding.x * 2.0f);
         const float buttonHeight = 42.0f * scale;
@@ -508,11 +515,13 @@ auto drawLauncher(Launcher& launcher, WindowState& state, LauncherView& view, SD
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(204, 148, 64, 255));
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(152, 99, 37, 255));
         ImGui::PushStyleColor(ImGuiCol_Text, view.m_dayTheme ? IM_COL32(255, 255, 255, 255) : ImGui::GetColorU32(ImGuiCol_Text));
-        ImGui::BeginDisabled(dialogOpen || (busy && (!downloading || launcher.m_downloadCommandPending)));
+        ImGui::BeginDisabled(dialogOpen || (busy && !canStop && (!downloading || launcher.m_downloadCommandPending)));
         action += "###game-action";
         if (ImGui::Button(action.c_str(), ImVec2(buttonWidth, buttonHeight)))
         {
-            if (downloading)
+            if (canStop)
+                view.m_showStopSessionPopup = true;
+            else if (downloading)
                 setDownloadPaused(launcher, !launcher.m_downloadPaused);
             else if (installed)
                 start(launcher, launcher.m_game, false);
@@ -614,12 +623,55 @@ auto drawLauncher(Launcher& launcher, WindowState& state, LauncherView& view, SD
                     view.m_language = Language::ENGLISH;
                 ImGui::EndTabItem();
             }
+            if (ImGui::BeginTabItem(localizedLabel("settings.graphics", "settings-graphics").c_str()))
+            {
+                const auto selectMode = [&](const GraphicsMode& mode, const char* label, const char* value) -> void
+                {
+                    if (ImGui::RadioButton(g_localization.get(label), launcher.m_graphicsMode == mode))
+                    {
+                        launcher.m_graphicsMode = mode;
+                        savePreference(launcher, "graphics-mode", value);
+                    }
+                };
+                selectMode(GraphicsMode::AUTO, "graphics.auto", "auto");
+                selectMode(GraphicsMode::DXVK, "graphics.dxvk", "dxvk");
+                selectMode(GraphicsMode::WINED3D, "graphics.wined3d", "wined3d");
+                ImGui::EndTabItem();
+            }
             drawUninstallTab(launcher, view, busy, installed);
             ImGui::EndTabBar();
         }
     }
     ImGui::EndChild();
 
+
+    const auto stopPopup = localizedLabel("game.stop_session", "session-stop");
+    if (view.m_showStopSessionPopup || state.m_openExitSessionPopup)
+    {
+        state.m_showExitSessionPopup = state.m_openExitSessionPopup;
+        state.m_openExitSessionPopup = false;
+        ImGui::OpenPopup(stopPopup.c_str());
+        view.m_showStopSessionPopup = false;
+    }
+    if (ImGui::BeginPopupModal(stopPopup.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+    {
+        ImGui::TextUnformatted(g_localization.get(state.m_showExitSessionPopup
+            ? "dialog.session.exit" : "dialog.session.stop"));
+        if (ImGui::Button(g_localization.get("dialog.cancel")))
+        {
+            state.m_showExitSessionPopup = false;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(g_localization.get("game.stop_session")))
+        {
+            state.m_exitAfterSession = state.m_showExitSessionPopup;
+            state.m_showExitSessionPopup = false;
+            launcher.m_process.stop();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
 
     drawUninstallDialogs(launcher, view);
     drawClosePopup(launcher, state, window, scale);

@@ -1,10 +1,11 @@
+# SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.16)
 project(spatula_launcher VERSION 0.1.0 LANGUAGES C CXX)
 
 find_package(OpenGL REQUIRED)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl>=7.85)
+pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl>=7.81)
 find_package(Threads REQUIRED)
 add_subdirectory(third_party)
 
@@ -20,10 +21,11 @@ add_executable(spatula-launcher
 )
 target_compile_features(spatula-launcher PRIVATE cxx_std_20)
 target_compile_definitions(spatula-launcher PRIVATE SPATULA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
-target_include_directories(spatula-launcher PRIVATE src)
+target_include_directories(spatula-launcher PRIVATE src third_party/SDL3/src/video/khronos)
 target_link_libraries(spatula-launcher PRIVATE spatula_imgui OpenGL::GL PkgConfig::CURL OpenSSL::Crypto Threads::Threads)
 
 install(TARGETS spatula-launcher RUNTIME DESTINATION bin)
+install(FILES LICENSE DESTINATION share/doc/spatula-launcher)
 install(PROGRAMS tools/umu/umu-run DESTINATION lib/spatula-launcher/umu)
 install(FILES tools/umu/LICENSE DESTINATION share/doc/spatula-launcher RENAME umu-LICENSE)
 install(DIRECTORY locales/ DESTINATION share/spatula-launcher/locales)

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 #include "launcher.h"
 
 #include <algorithm>
@@ -179,7 +180,9 @@ auto pollProcess(Launcher& launcher) -> void
         else
         {
             resetRuntimePhase(launcher);
-            if (launcher.m_process.start(launcher.m_umu, executable, launcher.m_runtimeRoot, launcher.m_statusDetail))
+            if (launcher.m_process.start(launcher.m_umu, executable, launcher.m_runtimeRoot,
+                    launcher.m_graphicsMode, !launcher.m_installMode && !launcher.m_uninstalling,
+                    launcher.m_statusDetail))
             {
                 launcher.m_status = launcher.m_uninstalling ? "game.uninstalling" :
                     launcher.m_installMode ? "game.installing" : "game.launching";
@@ -208,8 +211,18 @@ auto pollProcess(Launcher& launcher) -> void
     int exitCode = 0;
     if (!launcher.m_process.poll(exitCode))
         return;
+    const bool stopped = launcher.m_process.stopping();
     launcher.m_process.reset();
     refreshRuntimeStatus(launcher);
+    if (stopped)
+    {
+        launcher.m_uninstalling = false;
+        if (std::exchange(launcher.m_installMode, false))
+            discoverInstalledGame(launcher);
+        launcher.m_status = "game.session_stopped";
+        launcher.m_statusDetail.clear();
+        return;
+    }
     launcher.m_status = exitCode == 0
         ? "game.exited"
         : "game.process_failed";
@@ -274,10 +287,6 @@ auto uninstallRuntime(Launcher& launcher) -> void
     if (!error)
         std::filesystem::remove_all(launcher.m_runtimeRoot / g_steamRuntimeDirectory, error);
     if (!error)
-        std::filesystem::remove_all(launcher.m_prefix, error);
-    if (!error)
-        std::filesystem::remove(launcher.m_config, error);
-    if (!error)
     {
         using Iterator = std::filesystem::directory_iterator;
         auto entry = Iterator(launcher.m_runtimeRoot, error);
@@ -295,7 +304,6 @@ auto uninstallRuntime(Launcher& launcher) -> void
                 break;
         }
     }
-    launcher.m_game.clear();
     resetRuntimePhase(launcher);
     refreshRuntimeStatus(launcher);
     launcher.m_status = error ? "runtime.cleanup_failed" : "runtime.cleaned";
@@ -321,6 +329,17 @@ auto initializeLauncher(Launcher& launcher, const std::filesystem::path& executa
     launcher.m_umu = std::filesystem::is_regular_file(installedUmu)
         ? installedUmu.lexically_normal() : std::filesystem::path(SPATULA_SOURCE_DIR) / "tools/umu/umu-run";
 
+    const auto developmentRuntime = std::filesystem::path(SPATULA_SOURCE_DIR) / "runtime";
+    const auto developmentUmu = developmentRuntime / "umu/umu-run";
+    // 开发环境复用完整的一套运行时，避免混用不同目录的前缀和运行时文件。
+    if (std::filesystem::is_directory(developmentRuntime / "prefix") &&
+        runtimeReady(developmentRuntime, 0) &&
+        std::filesystem::is_regular_file(developmentUmu) && access(developmentUmu.c_str(), X_OK) == 0)
+    {
+        launcher.m_runtimeRoot = developmentRuntime;
+        launcher.m_umu = developmentUmu;
+    }
+
     launcher.m_prefix = launcher.m_runtimeRoot / "prefix";
     refreshRuntimeStatus(launcher);
     launcher.m_localGameDirectory = homeDirectory / "App/jkchess";
@@ -329,6 +348,14 @@ auto initializeLauncher(Launcher& launcher, const std::filesystem::path& executa
     if (!std::filesystem::exists(launcher.m_config.parent_path()) &&
         std::filesystem::is_directory(legacyConfig))
         launcher.m_config = legacyConfig / "game-entry";
+    std::ifstream graphicsConfig(launcher.m_config.parent_path() / "graphics-mode");
+    std::string graphicsMode;
+    graphicsConfig >> graphicsMode;
+    if (graphicsMode == "dxvk")
+        launcher.m_graphicsMode = GraphicsMode::DXVK;
+    else if (graphicsMode == "wined3d")
+        launcher.m_graphicsMode = GraphicsMode::WINED3D;
+
     std::string saved;
     std::ifstream config(launcher.m_config);
     if (argument && isGameEntry(argument))

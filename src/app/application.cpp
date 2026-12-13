@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 #include "application.h"
 
 #include <SDL3/SDL.h>
@@ -252,7 +253,7 @@ auto runApplication(int argc, char** argv) -> int
     };
 
     Uint64 runtimeCheckedAt = SDL_GetTicks();
-    while (!state.m_exitRequested)
+    while (true)
     {
         const auto frameStart = SDL_GetTicks();
 
@@ -301,6 +302,16 @@ auto runApplication(int argc, char** argv) -> int
             const std::lock_guard<std::mutex> lock(state.m_dialogMutex);
             if (state.m_exitRequested && state.m_dialogOpen)
                 state.m_exitRequested = false;
+            if (state.m_exitRequested && launcher.m_process.active())
+            {
+                state.m_exitRequested = false;
+                state.m_openExitSessionPopup = true;
+                SDL_ShowWindow(window);
+                SDL_RestoreWindow(window);
+                state.m_hiddenToTray = false;
+            }
+            if (state.m_exitAfterSession && !launcher.m_process.active())
+                state.m_exitRequested = true;
         }
         if (state.m_exitRequested)
             break;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 #ifndef LAUNCHER_VIEW_H
 #define LAUNCHER_VIEW_H
 
@@ -21,6 +22,7 @@ struct LauncherView
     std::array<float, 3> m_buttonHover{};
     int m_tab{0};
     float m_runtimeSectionHeight{ 0.0f };
+    bool m_showStopSessionPopup{ false };
     bool m_showUninstallRuntimePopup{false};
     bool m_showUninstallGamePopup{false};
     bool m_dayTheme{true};

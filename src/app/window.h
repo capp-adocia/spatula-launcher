@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 #ifndef WINDOW_H
 #define WINDOW_H
 
@@ -21,6 +22,9 @@ struct WindowState
     bool m_exitOnClose{false};
     bool m_closePreferenceSet{false};
     bool m_exitRequested{false};
+    bool m_openExitSessionPopup{ false };
+    bool m_showExitSessionPopup{ false };
+    bool m_exitAfterSession{ false };
     bool m_hiddenToTray{false};
     bool m_dialogFailed{false};
 };

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 #ifndef LOCALIZATION_H
 #define LOCALIZATION_H
 

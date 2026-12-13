@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 #ifndef LAUNCHER_H
 #define LAUNCHER_H
 
@@ -30,6 +31,7 @@ struct Launcher
     bool m_downloadCommandPending{ false };
     bool m_installMode{false};
     bool m_uninstalling{false};
+    GraphicsMode m_graphicsMode{ GraphicsMode::AUTO };
     Process m_process;
     RuntimeSetup m_runtimeSetup;
 };

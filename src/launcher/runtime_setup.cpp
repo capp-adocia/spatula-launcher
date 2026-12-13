@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 #include "runtime_setup.h"
 
 #include <curl/curl.h>
@@ -109,8 +110,18 @@ static auto downloadOnce(const RuntimePackage& package, const fs::path& partial,
 
     curl_easy_setopt(curl.get(), CURLOPT_URL, package.m_url);
     curl_easy_setopt(curl.get(), CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS_STR, "https");
-    curl_easy_setopt(curl.get(), CURLOPT_REDIR_PROTOCOLS_STR, "https");
+    // Ubuntu 22.04 的 libcurl 7.81 通过位掩码限制下载和重定向协议。
+#if LIBCURL_VERSION_NUM >= 0x075500
+    const auto protocolStatus = curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS_STR, "https");
+    const auto redirectStatus = curl_easy_setopt(curl.get(), CURLOPT_REDIR_PROTOCOLS_STR, "https");
+#else
+    const auto protocolStatus = curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
+    const auto redirectStatus = curl_easy_setopt(curl.get(), CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS);
+#endif
+    if (protocolStatus != CURLE_OK)
+        return protocolStatus;
+    if (redirectStatus != CURLE_OK)
+        return redirectStatus;
     curl_easy_setopt(curl.get(), CURLOPT_FAILONERROR, 1L);
     curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT, 15L);
