@@ -29,3 +29,6 @@ chmod +x start.sh
 运行截图：
 ![ubuntu22.04虚拟机运行时截图](assets/image/ubuntu22.04_vm_runtime.png)
 
+## 关于
+
+有什么问题可以在通过2636427505@qq.com联系我
