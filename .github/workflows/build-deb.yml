@@ -48,9 +48,9 @@ jobs:
       - name: Configure
         run: cmake -S . -B build/Release -DCMAKE_BUILD_TYPE=Release
       - name: Build aria2
-        run: cmake --build build/Release --target aria2-build --parallel 2
+        run: cmake --build build/Release --target aria2-build --parallel "$(nproc)"
       - name: Build launcher
-        run: cmake --build build/Release --target spatula-launcher --parallel 2
+        run: cmake --build build/Release --target spatula-launcher --parallel "$(nproc)"
       - name: Package DEB
         run: cpack --config build/Release/CPackConfig.cmake -C Release -G DEB -B build
       - name: Name package
