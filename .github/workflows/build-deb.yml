@@ -50,11 +50,18 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Build and package
+      - name: Configure
+        run: cmake -S . -B build/Release -DCMAKE_BUILD_TYPE=Release
+      - name: Build aria2
+        run: cmake --build build/Release --target aria2-build --parallel 2
+      - name: Build launcher
+        run: cmake --build build/Release --target spatula-launcher --parallel 2
+      - name: Package DEB
+        run: cpack --config build/Release/CPackConfig.cmake -C Release -G DEB -B build
+      - name: Name package
         env:
           PACKAGE_TARGET: ${{ matrix.target }}
         run: |
-          bash ./start.sh Release build
           shopt -s nullglob
           packages=(build/*.deb)
           test "${#packages[@]}" -eq 1
