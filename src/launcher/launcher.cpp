@@ -107,7 +107,7 @@ auto start(Launcher& launcher, const std::filesystem::path& path, const bool& in
         setGameStep(launcher, GameStep::RUNTIME, StepState::ACTIVE);
     try
     {
-        launcher.m_runtimeSetup.start(launcher.m_runtimeRoot);
+        launcher.m_runtimeSetup.start(launcher.m_runtimeRoot, launcher.m_aria2);
     }
     catch (const std::system_error& failure)
     {
@@ -493,6 +493,9 @@ auto initializeLauncher(Launcher& launcher, const std::filesystem::path& executa
         launcher.m_runtimeRoot = legacyRuntime;
     launcher.m_umu = std::filesystem::is_regular_file(installedUmu)
         ? installedUmu.lexically_normal() : std::filesystem::path(SPATULA_SOURCE_DIR) / "tools/umu/umu-run";
+    const auto installedAria2 = binaryDirectory / "../lib/spatula-launcher/aria2c";
+    launcher.m_aria2 = std::filesystem::is_regular_file(installedAria2)
+        ? installedAria2.lexically_normal() : std::filesystem::path(SPATULA_ARIA2_PATH);
 
     const auto developmentRuntime = std::filesystem::path(SPATULA_SOURCE_DIR) / "runtime";
     const auto developmentUmu = developmentRuntime / "umu/umu-run";

@@ -24,6 +24,7 @@ struct Launcher
     std::filesystem::path m_localGameDirectory;
     std::filesystem::path m_config;
     std::filesystem::path m_umu;
+    std::filesystem::path m_aria2;
     std::filesystem::path m_dataDirectory;
     std::filesystem::path m_pendingExecutable;
     std::string m_status;

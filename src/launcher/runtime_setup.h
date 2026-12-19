@@ -48,14 +48,15 @@ public:
     RuntimeSetup(const RuntimeSetup&) = delete;
     auto operator=(const RuntimeSetup&) -> RuntimeSetup& = delete;
 
-    auto start(const std::filesystem::path& root) -> void;
+    auto start(const std::filesystem::path& root, const std::filesystem::path& aria2) -> void;
     auto setPaused(const bool& paused) -> void;
     auto snapshot(void) -> RuntimeProgress;
     auto active(void) const -> bool;
     auto stop(void) -> void;
 
 private:
-    auto prepare(const std::stop_token& stop, const std::filesystem::path& root) -> void;
+    auto prepare(const std::stop_token& stop, const std::filesystem::path& root,
+        const std::filesystem::path& aria2) -> void;
 
     std::mutex m_mutex;
     RuntimeProgress m_progress;

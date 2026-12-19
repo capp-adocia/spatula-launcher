@@ -1,0 +1,71 @@
+name: Build DEB packages
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: ubuntu-22.04
+            image: ubuntu:22.04
+          - target: ubuntu-24.04
+            image: ubuntu:24.04
+          - target: ubuntu-26.04
+            image: ubuntu:26.04
+          - target: debian-12
+            image: debian:12
+          - target: debian-13
+            image: debian:13
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates git build-essential cmake pkg-config dpkg-dev file \
+            autoconf automake libtool autopoint gettext \
+            libcurl4-openssl-dev libssl-dev libarchive-dev zlib1g-dev \
+            libgl1-mesa-dev libegl1-mesa-dev libasound2-dev libpulse-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev \
+            libxi-dev libxss-dev libxtst-dev libwayland-dev libxkbcommon-dev \
+            libdrm-dev libgbm-dev libudev-dev libdbus-1-dev libibus-1.0-dev
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and package
+        env:
+          PACKAGE_TARGET: ${{ matrix.target }}
+        run: |
+          bash ./start.sh Release build
+          shopt -s nullglob
+          packages=(build/*.deb)
+          test "${#packages[@]}" -eq 1
+          version=$(dpkg-deb -f "${packages[0]}" Version)
+          architecture=$(dpkg-deb -f "${packages[0]}" Architecture)
+          test "$architecture" = amd64
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$GITHUB_REF_NAME" = "v$version"
+          fi
+          mkdir -p dist
+          mv -- "${packages[0]}" "dist/spatula-launcher_${version}_${PACKAGE_TARGET}_${architecture}.deb"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spatula-deb-${{ matrix.target }}
+          path: dist/*.deb
+          if-no-files-found: error

@@ -10,13 +10,17 @@
 #include <cstdio>
 #include <fstream>
 #include <memory>
+#include <regex>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <spawn.h>
 #include <sys/file.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -175,6 +179,265 @@ static auto downloadOnce(const RuntimePackage& package, const fs::path& partial,
     return result;
 }
 
+struct Aria2Process
+{
+    pid_t m_pid{ -1 };
+    int m_port{};
+    std::string m_secret;
+    std::string m_gid;
+
+    ~Aria2Process(void)
+    {
+        if (m_pid > 0)
+        {
+            rpc("aria2.forceShutdown", "[\"token:" + m_secret + "\"]");
+            wait();
+            if (m_pid > 0)
+            {
+                int status = 0;
+                const auto result = waitpid(m_pid, &status, WNOHANG);
+                if (result == 0)
+                {
+                    kill(m_pid, SIGKILL);
+                    waitpid(m_pid, nullptr, 0);
+                }
+                m_pid = -1;
+            }
+        }
+    }
+
+    auto wait(void) -> void
+    {
+        if (m_pid <= 0)
+            return;
+        for (int attempt = 0; attempt < 20; ++attempt)
+        {
+            const auto result = waitpid(m_pid, nullptr, WNOHANG);
+            if (result == m_pid || (result < 0 && errno == ECHILD))
+            {
+                m_pid = -1;
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    }
+
+    auto rpc(const std::string& method, const std::string& params) const -> std::string
+    {
+        const std::string body = "{\"jsonrpc\":\"2.0\",\"id\":\"spatula\",\"method\":\"" +
+            method + "\",\"params\":" + params + "}";
+        std::string response;
+        std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
+        if (!curl)
+            return {};
+        curl_slist* headers = nullptr;
+        headers = curl_slist_append(headers, "Content-Type: application/json");
+        curl_easy_setopt(curl.get(), CURLOPT_URL, ("http://127.0.0.1:" + std::to_string(m_port) + "/jsonrpc").c_str());
+        curl_easy_setopt(curl.get(), CURLOPT_PROXY, "");
+        curl_easy_setopt(curl.get(), CURLOPT_NOPROXY, "*");
+        curl_easy_setopt(curl.get(), CURLOPT_HTTPHEADER, headers);
+        curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDS, body.c_str());
+        curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size()));
+        curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, +[](char* data, size_t size, size_t count, void* output) -> size_t
+        {
+            static_cast<std::string*>(output)->append(data, size * count);
+            return size * count;
+        });
+        curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &response);
+        curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT_MS, 500L);
+        curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT_MS, 1500L);
+        curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
+        curl_easy_perform(curl.get());
+        curl_slist_free_all(headers);
+        return response;
+    }
+
+    auto status(const std::vector<std::string>& fields) const -> std::string
+    {
+        std::string requested = "[";
+        for (const auto& field : fields)
+        {
+            if (requested.size() > 1)
+                requested += ',';
+            requested += "\"";
+            requested += field;
+            requested += "\"";
+        }
+        requested += ']';
+        return rpc("aria2.tellStatus", "[\"token:" + m_secret + "\",\"" + m_gid + "\"," + requested + "]");
+    }
+};
+
+static auto chooseRpcPort(void) -> int
+{
+    const int socketFd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (socketFd < 0)
+        throw std::system_error(errno, std::generic_category(), "socket");
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = 0;
+    const bool bound = bind(socketFd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0;
+    socklen_t length = sizeof(address);
+    const bool read = bound && getsockname(socketFd, reinterpret_cast<sockaddr*>(&address), &length) == 0;
+    const int error = errno;
+    close(socketFd);
+    if (!read)
+        throw std::system_error(error, std::generic_category(), "select aria2 RPC port");
+    return ntohs(address.sin_port);
+}
+
+static auto readDownloadStats(const std::string& response, const char* name) -> double
+{
+    const std::regex pattern(std::string("\"") + name +
+        "\"\\s*:\\s*\"?([0-9]+)\"?");
+    std::smatch match;
+    if (!std::regex_search(response, match, pattern))
+        return 0.0;
+    return std::stod(match[1].str());
+}
+
+static auto readDownloadText(const std::string& response, const char* name) -> std::string
+{
+    const std::regex pattern(std::string("\"") + name +
+        "\"\\s*:\\s*\"([^\"]*)\"");
+    std::smatch match;
+    return std::regex_search(response, match, pattern) ? match[1].str() : std::string{};
+}
+
+static auto downloadWithAria2(const RuntimePackage& package, const fs::path& partial,
+    DownloadContext& context, const fs::path& aria2Path) -> CURLcode
+{
+    std::error_code error;
+    if (!fs::is_regular_file(aria2Path, error) || access(aria2Path.c_str(), X_OK) != 0)
+        return CURLE_FAILED_INIT;
+
+    Aria2Process process;
+    process.m_port = chooseRpcPort();
+    std::ifstream uuid("/proc/sys/kernel/random/uuid");
+    uuid >> process.m_secret;
+    if (process.m_secret.empty())
+        throw std::runtime_error("Could not create aria2 RPC secret");
+
+    const int nullFd = open("/dev/null", O_WRONLY | O_CLOEXEC);
+    if (nullFd < 0)
+        throw std::system_error(errno, std::generic_category(), "open /dev/null");
+    posix_spawn_file_actions_t actions;
+    int spawnError = posix_spawn_file_actions_init(&actions);
+    if (spawnError != 0)
+    {
+        close(nullFd);
+        throw std::system_error(spawnError, std::generic_category(), "prepare aria2");
+    }
+    posix_spawn_file_actions_adddup2(&actions, nullFd, STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&actions, nullFd, STDERR_FILENO);
+
+    std::vector<std::string> values{
+        aria2Path.string(), "--enable-rpc=true", "--rpc-listen-all=false",
+        "--rpc-listen-port=" + std::to_string(process.m_port), "--rpc-secret=" + process.m_secret,
+        "--quiet=true", "--console-log-level=error", "--summary-interval=0",
+        "--max-connection-per-server=8", "--split=8", "--min-split-size=16M",
+        "--file-allocation=none", "--continue=true", "--auto-save-interval=1",
+        "--auto-file-renaming=false", "--allow-overwrite=false", "--max-tries=5", "--retry-wait=2",
+        "--connect-timeout=15", "--timeout=30", "--dir=" + partial.parent_path().string(),
+        "--out=" + partial.filename().string(), package.m_url
+    };
+    std::vector<char*> arguments;
+    for (auto& value : values)
+        arguments.push_back(value.data());
+    arguments.push_back(nullptr);
+    spawnError = posix_spawn(&process.m_pid, aria2Path.c_str(), &actions, nullptr, arguments.data(), environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(nullFd);
+    if (spawnError != 0)
+        throw std::system_error(spawnError, std::generic_category(), "start aria2");
+
+    const auto started = DownloadContext::Clock::now();
+    auto lastTick = started;
+    auto elapsed = 0.0;
+    auto lastPaused = false;
+    bool pauseCommandSent = false;
+    const auto rpcDeadline = started + std::chrono::seconds(20);
+    for (;;)
+    {
+        if (context.m_stop.stop_requested())
+        {
+            process.rpc("aria2.forceShutdown", "[\"token:" + process.m_secret + "\"]");
+            process.wait();
+            return CURLE_ABORTED_BY_CALLBACK;
+        }
+        if (context.m_pauseRequested != pauseCommandSent && !process.m_gid.empty())
+        {
+            process.rpc(context.m_pauseRequested ? "aria2.pause" : "aria2.unpause",
+                "[\"token:" + process.m_secret + "\",\"" + process.m_gid + "\"]");
+            pauseCommandSent = context.m_pauseRequested;
+        }
+
+        std::string response;
+        if (process.m_gid.empty())
+        {
+            response = process.rpc("aria2.tellActive",
+                "[\"token:" + process.m_secret + "\",[\"gid\",\"status\",\"totalLength\",\"completedLength\",\"downloadSpeed\"]]");
+            static const std::regex gidPattern(R"re("gid"\s*:\s*"([0-9a-f]+)")re");
+            std::smatch match;
+            if (std::regex_search(response, match, gidPattern))
+                process.m_gid = match[1].str();
+        }
+        else
+            response = process.status({"status", "totalLength", "completedLength", "downloadSpeed", "errorCode", "errorMessage"});
+
+        if (!process.m_gid.empty() && !response.empty())
+        {
+            const auto status = readDownloadText(response, "status");
+            const auto total = readDownloadStats(response, "totalLength");
+            const auto completed = readDownloadStats(response, "completedLength");
+            const auto speed = readDownloadStats(response, "downloadSpeed");
+            const auto now = DownloadContext::Clock::now();
+            const bool paused = status == "paused" || context.m_pauseRequested;
+            if (!lastPaused && !paused)
+                elapsed += std::chrono::duration<double>(now - lastTick).count();
+            lastTick = now;
+            lastPaused = paused;
+            {
+                const std::lock_guard lock(context.m_mutex);
+                context.m_progress.m_paused = paused;
+                context.m_progress.m_fraction = total > 0.0
+                    ? static_cast<float>(std::clamp(completed / total, 0.0, 1.0)) : -1.0f;
+                context.m_progress.m_download.m_elapsedSeconds = elapsed;
+                context.m_progress.m_download.m_bytesPerSecond = paused ? 0.0 : speed;
+                context.m_progress.m_download.m_remainingSeconds = total > completed && speed > 0.0
+                    ? (total - completed) / speed : -1.0;
+            }
+            if (status == "complete")
+            {
+                process.rpc("aria2.shutdown", "[\"token:" + process.m_secret + "\"]");
+                process.wait();
+                return CURLE_OK;
+            }
+            if (status == "error" || status == "removed")
+                throw std::runtime_error(readDownloadText(response, "errorMessage").empty()
+                    ? "aria2 download failed" : readDownloadText(response, "errorMessage"));
+        }
+        else
+        {
+            int childStatus = 0;
+            const auto child = waitpid(process.m_pid, &childStatus, WNOHANG);
+            if (child == process.m_pid)
+            {
+                process.m_pid = -1;
+                if (WIFEXITED(childStatus) && WEXITSTATUS(childStatus) == 0 && fs::is_regular_file(partial))
+                    return CURLE_OK;
+                throw std::runtime_error("aria2 stopped before the download was registered");
+            }
+            if (child < 0 && errno != EINTR)
+                throw std::system_error(errno, std::generic_category(), "wait for aria2");
+            if (DownloadContext::Clock::now() >= rpcDeadline)
+                throw std::runtime_error("aria2 local RPC stopped responding");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+}
+
 static auto verifyArchive(const fs::path& path, const RuntimePackage& package, const std::stop_token& stop) -> bool
 {
     std::ifstream input(path, std::ios::binary);
@@ -266,11 +529,14 @@ auto RuntimeSetup::active(void) const -> bool
     return m_worker.joinable();
 }
 
-auto RuntimeSetup::start(const fs::path& root) -> void
+auto RuntimeSetup::start(const fs::path& root, const fs::path& aria2) -> void
 {
     m_progress = {};
     m_pauseRequested = false;
-    m_worker = std::jthread([this, root](const std::stop_token& stop) -> void { prepare(stop, root); });
+    m_worker = std::jthread([this, root, aria2](const std::stop_token& stop) -> void
+    {
+        prepare(stop, root, aria2);
+    });
 }
 
 auto RuntimeSetup::stop(void) -> void
@@ -293,7 +559,7 @@ auto RuntimeSetup::snapshot(void) -> RuntimeProgress
     return m_progress;
 }
 
-auto RuntimeSetup::prepare(const std::stop_token& stop, const fs::path& root) -> void
+auto RuntimeSetup::prepare(const std::stop_token& stop, const fs::path& root, const fs::path& aria2) -> void
 {
     const auto update = [&](const RuntimePhase& phase, const float& fraction) -> void
     {
@@ -328,7 +594,9 @@ auto RuntimeSetup::prepare(const std::stop_token& stop, const fs::path& root) ->
             int attempts = 0;
             for (;;)
             {
-                const auto result = downloadOnce(package, partial, download);
+                const auto result = index == 0
+                    ? downloadWithAria2(package, partial, download, aria2)
+                    : downloadOnce(package, partial, download);
                 if (stop.stop_requested())
                     return;
                 if (result == CURLE_OK)

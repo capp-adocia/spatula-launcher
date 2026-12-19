@@ -827,6 +827,7 @@ auto drawLauncher(Launcher& launcher, WindowState& state, LauncherView& view, SD
         ImGui::OpenPopup(stopPopup.c_str());
         view.m_showStopSessionPopup = false;
     }
+    ImGui::SetNextWindowSize(ImVec2(360.0f * scale, 0.0f), ImGuiCond_Appearing);
     if (ImGui::BeginPopupModal(stopPopup.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize))
     {
         ImGui::TextWrapped("%s", g_localization.get(launcher.m_installMode ? "dialog.install.stop" :
