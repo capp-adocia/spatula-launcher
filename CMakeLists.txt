@@ -24,7 +24,7 @@ ExternalProject_Add(aria2-build
     BINARY_DIR "${ARIA2_BUILD_DIR}"
     DOWNLOAD_COMMAND ${CMAKE_COMMAND} -E copy_directory "${ARIA2_SOURCE_DIR}" "${ARIA2_BUILD_SOURCE_DIR}"
     CONFIGURE_COMMAND /bin/sh -c
-        "cd '${ARIA2_BUILD_SOURCE_DIR}' && autoreconf -fi && cd '${ARIA2_BUILD_DIR}' && CFLAGS='-O2 -DNDEBUG' CXXFLAGS='-O2 -DNDEBUG' '${ARIA2_BUILD_SOURCE_DIR}/configure' --prefix='${ARIA2_INSTALL_DIR}' --disable-shared --enable-static --disable-bittorrent --disable-metalink --disable-websocket --without-libxml2 --without-libexpat --without-libgcrypt --without-libcares --without-libssh2 --without-libuv --without-sqlite3 --with-openssl"
+        "cd '${ARIA2_BUILD_SOURCE_DIR}' && autoreconf -fi -I m4 && cd '${ARIA2_BUILD_DIR}' && CFLAGS='-O2 -DNDEBUG' CXXFLAGS='-O2 -DNDEBUG' '${ARIA2_BUILD_SOURCE_DIR}/configure' --prefix='${ARIA2_INSTALL_DIR}' --disable-shared --enable-static --disable-bittorrent --disable-metalink --disable-websocket --without-libxml2 --without-libexpat --without-libgcrypt --without-libcares --without-libssh2 --without-libuv --without-sqlite3 --with-openssl"
     BUILD_COMMAND ${CMAKE_MAKE_PROGRAM} -j2
     INSTALL_COMMAND ${CMAKE_MAKE_PROGRAM} install
     BUILD_BYPRODUCTS "${ARIA2_EXECUTABLE}"
