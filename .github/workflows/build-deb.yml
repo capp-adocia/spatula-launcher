@@ -2,11 +2,6 @@ name: Build DEB packages
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - main
-    tags:
-      - 'v*'
 
 permissions:
   contents: read
@@ -72,7 +67,7 @@ jobs:
             test "$GITHUB_REF_NAME" = "v$version"
           fi
           mkdir -p dist
-          mv -- "${packages[0]}" "dist/spatula-launcher_${version}_${PACKAGE_TARGET}_${architecture}.deb"
+          mv -- "${packages[0]}" "dist/spatula-launcher_${PACKAGE_TARGET}_${architecture}.deb"
       - uses: actions/upload-artifact@v4
         with:
           name: spatula-deb-${{ matrix.target }}
