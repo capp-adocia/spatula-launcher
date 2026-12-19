@@ -20,7 +20,7 @@ namespace spatula
 {
 static auto hasHardwareVulkan(void) -> bool
 {
-    // 动态探测，让没有 Vulkan 加载器的系统也能打开启动器。
+    // 动态探测，让没有Vulkan加载器的系统也能打开启动器。
     std::unique_ptr<SDL_SharedObject, decltype(&SDL_UnloadObject)> loader(
         SDL_LoadObject("libvulkan.so.1"), SDL_UnloadObject);
     if (!loader)
@@ -129,7 +129,7 @@ static auto sessionProcesses(const std::string& tag) -> std::vector<SessionProce
 
 static auto signalSessionProcess(const SessionProcess& process, const std::string& tag, const int& signal) -> bool
 {
-    // pidfd 将信号绑定到原进程，避免 PID 复用时误伤其他进程。
+    // pidfd将信号绑定到原进程，避免PID复用时误伤其他进程。
     const auto fd = static_cast<int>(syscall(SYS_pidfd_open, process.m_pid, 0));
     if (fd < 0)
         return false;
@@ -152,6 +152,7 @@ struct Process::Handles
     bool m_exitReceived{};
     bool m_sawExecutable{};
     bool m_canAutoStop{};
+    bool m_autoStopping{};
 };
 
 Process::Process(void) : m_handles(std::make_unique<Handles>()) {}
@@ -218,6 +219,26 @@ auto Process::start(const std::filesystem::path& umu, const std::filesystem::pat
     return active();
 }
 
+auto Process::startUpdateCheck(const fs::path& game,
+    const fs::path& donor, const fs::path& legacyDonor, std::string& error) -> bool
+{
+    if (active())
+        return false;
+
+    const char* args[]{ "/proc/self/exe", "--check-game-update", game.c_str(), donor.c_str(), legacyDonor.c_str(), nullptr };
+    const auto properties = SDL_CreateProperties();
+    if (properties && SDL_SetPointerProperty(properties, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, args) &&
+        SDL_SetNumberProperty(properties, SDL_PROP_PROCESS_CREATE_STDOUT_NUMBER, SDL_PROCESS_STDIO_APP) &&
+        SDL_SetBooleanProperty(properties, SDL_PROP_PROCESS_CREATE_STDERR_TO_STDOUT_BOOLEAN, true))
+        m_handles->m_process = SDL_CreateProcessWithProperties(properties);
+    if (active())
+        m_handles->m_output = SDL_GetProcessOutput(m_handles->m_process);
+    else
+        error = SDL_GetError();
+    SDL_DestroyProperties(properties);
+    return active();
+}
+
 auto Process::read(char* buffer, const std::size_t& size) -> std::size_t
 {
     return m_handles->m_output ? SDL_ReadIO(m_handles->m_output, buffer, size) : 0;
@@ -230,6 +251,13 @@ auto Process::poll(int& exitCode) -> bool
 
     auto& session = *m_handles;
     session.m_exitReceived = SDL_WaitProcess(session.m_process, false, &session.m_exitCode);
+    if (session.m_tag.empty())
+    {
+        if (stopping() && !session.m_exitReceived)
+            SDL_KillProcess(session.m_process, SDL_GetTicks() - session.m_stopRequestedAt >= 3000);
+        exitCode = session.m_exitCode;
+        return session.m_exitReceived;
+    }
     const auto now = SDL_GetTicks();
     if (now < session.m_nextCheck)
         return false;
@@ -247,7 +275,10 @@ auto Process::poll(int& exitCode) -> bool
         const bool clientRunning = std::any_of(processes.begin(), processes.end(),
             [&](const SessionProcess& process) -> bool { return process.m_image == session.m_executable; });
         if (session.m_sawExecutable && !clientRunning)
+        {
+            session.m_autoStopping = true;
             stop();
+        }
         session.m_sawExecutable |= clientRunning;
     }
 
@@ -268,6 +299,11 @@ auto Process::active(void) const -> bool
     return m_handles->m_process != nullptr;
 }
 
+auto Process::sawExecutable(void) const -> bool
+{
+    return m_handles->m_sawExecutable;
+}
+
 auto Process::stop(void) -> void
 {
     if (active() && !stopping())
@@ -280,6 +316,11 @@ auto Process::stop(void) -> void
 auto Process::stopping(void) const -> bool
 {
     return m_handles->m_stopRequestedAt != 0;
+}
+
+auto Process::stoppedByUser(void) const -> bool
+{
+    return stopping() && !m_handles->m_autoStopping;
 }
 
 auto Process::reset(void) -> void

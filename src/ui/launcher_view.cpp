@@ -36,6 +36,8 @@ static auto statusText(const Launcher& launcher) -> std::string
     if (launcher.m_status == "game.process_failed" || launcher.m_status == "game.process_start_failed" ||
         launcher.m_status == "runtime.setup_failed")
         return label + launcher.m_statusDetail;
+    if (launcher.m_status == "game.update_failed" && !launcher.m_statusDetail.empty())
+        return label + "\n" + launcher.m_statusDetail;
     return label;
 }
 
@@ -241,84 +243,241 @@ static auto drawUninstallDialogs(Launcher& launcher, LauncherView& view) -> void
     }
 }
 
-static auto drawRuntimeStatus(const Launcher& launcher, const bool& dayTheme, const float& scale) -> void
+static auto drawStepIcon(const StepState& state, const ImVec2& center, const float& radius,
+    const bool& paused, const float& scale) -> void
 {
-    const char* labels[]{g_localization.get("runtime.proton"), g_localization.get("runtime.steam")};
-    ImGui::Spacing();
-    ImGui::Separator();
-
-    for (int index = 0; index < 2; ++index)
+    auto* draw = ImGui::GetWindowDrawList();
+    constexpr auto gray = IM_COL32(136, 147, 162, 255);
+    constexpr auto yellow = IM_COL32(222, 166, 42, 255);
+    if (state == StepState::WAITING)
     {
-        const bool ready = launcher.m_runtimeReady[index];
-        const auto phase = launcher.m_runtimeComponent == index
-            ? launcher.m_runtimePhase : RuntimePhase::IDLE;
-        const bool downloading = phase == RuntimePhase::DOWNLOADING;
-        const bool working = downloading || phase == RuntimePhase::VERIFYING || phase == RuntimePhase::EXTRACTING;
-        const float radius = 10.0f * scale;
-        const auto position = ImGui::GetCursorScreenPos();
-        const ImVec2 center(position.x + radius, position.y + std::max(radius, ImGui::GetTextLineHeight() * 0.5f));
-        auto* drawList = ImGui::GetWindowDrawList();
-        const auto color = ready ? IM_COL32(40, 166, 90, 255)
-            : working ? IM_COL32(56, 132, 224, 255) : IM_COL32(213, 65, 65, 255);
-        drawList->AddCircleFilled(center, radius, color);
-        const auto stroke = [&](const float& x1, const float& y1, const float& x2, const float& y2) -> void
-        {
-            drawList->AddLine(ImVec2(center.x + x1 * radius / 6.0f, center.y + y1 * radius / 6.0f),
-                ImVec2(center.x + x2 * radius / 6.0f, center.y + y2 * radius / 6.0f), IM_COL32_WHITE, 2.0f * scale);
-        };
-        if (ready)
-        {
-            stroke(-3, 0, -1, 2);
-            stroke(-1, 2, 3, -2);
-        }
-        else if (working)
-        {
-            stroke(-2, 0, 2, 0);
-        }
-        else
-        {
-            stroke(-2, -2, 2, 2);
-            stroke(-2, 2, 2, -2);
-        }
-
-        ImGui::Dummy(ImVec2(radius * 2, std::max(radius * 2, ImGui::GetTextLineHeight())));
-        ImGui::SameLine();
-        const char* status = ready ? g_localization.get("runtime.ready") : g_localization.get("runtime.missing");
-        switch (phase)
-        {
-        case RuntimePhase::DOWNLOADING:
-            status = launcher.m_downloadPaused ? g_localization.get("runtime.paused") : g_localization.get("runtime.downloading");
-            break;
-        case RuntimePhase::VERIFYING: status = g_localization.get("runtime.verifying"); break;
-        case RuntimePhase::EXTRACTING: status = g_localization.get("runtime.extracting"); break;
-        case RuntimePhase::FAILED: status = g_localization.get("runtime.failed"); break;
-        case RuntimePhase::IDLE: break;
-        }
-        ImGui::TextUnformatted(labels[index]);
-        ImGui::SameLine();
-        const float statusWidth = ImGui::CalcTextSize(status).x;
-        ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
-            std::max(0.0f, ImGui::GetContentRegionAvail().x - statusWidth));
-        ImGui::TextUnformatted(status);
-
-        if (working)
-        {
-            const auto progress = launcher.m_progress[index];
-            char percentage[16]{};
-            std::snprintf(percentage, sizeof(percentage), "%.2f%%", std::max(0.0f, progress) * 100.0f);
-            ImGui::TextUnformatted(progress < 0 && !launcher.m_downloadPaused ? g_localization.get("runtime.connecting") : percentage);
-            const float barHeight = 8.0f * scale;
-            ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, barHeight * 0.5f);
-            ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
-            ImGui::PushStyleColor(ImGuiCol_FrameBg,
-                dayTheme ? IM_COL32(219, 229, 242, 255) : IM_COL32(44, 56, 74, 255));
-            ImGui::PushStyleColor(ImGuiCol_PlotHistogram,
-                dayTheme ? IM_COL32(42, 113, 224, 255) : IM_COL32(88, 158, 255, 255));
-            ImGui::ProgressBar(std::max(0.0f, progress), ImVec2(-1.0f, barHeight), "");
-            ImGui::PopStyleColor(2);
-            ImGui::PopStyleVar(2);
-        }
+        draw->AddCircle(center, radius, gray, 24, 1.6f * scale);
+        return;
     }
+    const auto stroke = [&](const float& x1, const float& y1, const float& x2, const float& y2) -> void
+    {
+        draw->AddLine(ImVec2(center.x + x1 * radius / 6.0f, center.y + y1 * radius / 6.0f),
+            ImVec2(center.x + x2 * radius / 6.0f, center.y + y2 * radius / 6.0f), IM_COL32_WHITE, 2.0f * scale);
+    };
+    if (state == StepState::ACTIVE)
+    {
+        if (paused)
+        {
+            draw->AddCircleFilled(center, radius, yellow, 24);
+            stroke(-1.4f, -2, -1.4f, 2);
+            stroke(1.4f, -2, 1.4f, 2);
+            return;
+        }
+        const float angle = static_cast<float>(ImGui::GetTime() * 5.0);
+        draw->AddCircle(center, radius, IM_COL32(136, 147, 162, 90), 24, 1.6f * scale);
+        draw->PathArcTo(center, radius, angle, angle + 4.6f, 24);
+        draw->PathStroke(yellow, 0, 2.5f * scale);
+        return;
+    }
+    draw->AddCircleFilled(center, radius,
+        state == StepState::COMPLETE ? IM_COL32(40, 166, 90, 255) : IM_COL32(213, 65, 65, 255), 24);
+    if (state == StepState::COMPLETE)
+    {
+        stroke(-3, 0, -1, 2);
+        stroke(-1, 2, 3, -2);
+    }
+    else
+    {
+        stroke(-2, -2, 2, 2);
+        stroke(-2, 2, 2, -2);
+    }
+}
+
+static auto downloadTime(const double& seconds) -> std::string
+{
+    if (seconds < 0.0 || !std::isfinite(seconds))
+        return "—";
+    const auto rounded = static_cast<long long>(std::ceil(std::min(seconds, 3599999.0)));
+    char value[32]{};
+    std::snprintf(value, sizeof(value), "%02lld:%02lld:%02lld", rounded / 3600, rounded / 60 % 60, rounded % 60);
+    return value;
+}
+
+static auto drawRightAlignedText(const char* text, const float& width) -> void
+{
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - width));
+    ImGui::TextWrapped("%s", text);
+}
+
+static auto drawRuntimeTree(Launcher& launcher, LauncherView& view, const StepState& state,
+    const char* label, const float& scale) -> void
+{
+    const int component = launcher.m_runtimeComponent;
+    const bool failed = state == StepState::FAILED;
+    if ((state == StepState::ACTIVE && component >= 0 && component != view.m_runtimeTreeComponent) ||
+        (failed && !view.m_runtimeTreeFailed))
+        view.m_runtimeExpanded = true;
+    else if (state == StepState::COMPLETE && view.m_runtimeTreeComponent >= 0)
+        view.m_runtimeExpanded = false;
+    view.m_runtimeTreeComponent = state == StepState::ACTIVE ? component : -1;
+    view.m_runtimeTreeFailed = failed;
+
+    ImGui::SetNextItemOpen(view.m_runtimeExpanded);
+    view.m_runtimeExpanded = ImGui::TreeNodeEx("##runtime-tree",
+        ImGuiTreeNodeFlags_NoTreePushOnOpen | ImGuiTreeNodeFlags_SpanAvailWidth, "%s", g_localization.get(label));
+
+    const bool downloading = launcher.m_runtimePhase == RuntimePhase::DOWNLOADING;
+    const std::array components{"runtime.proton", "runtime.steam"};
+    if (!view.m_runtimeExpanded)
+    {
+        if (state == StepState::ACTIVE && component >= 0)
+        {
+            char progress[24]{};
+            const char* name = g_localization.get(components[component]);
+            const float available = ImGui::GetContentRegionAvail().x;
+            ImGui::TextDisabled("%s", name);
+            if (downloading && launcher.m_progress[component] >= 0.0f)
+            {
+                std::snprintf(progress, sizeof(progress), "%.2f%%", launcher.m_progress[component] * 100.0f);
+                const float width = ImGui::CalcTextSize(progress).x;
+                if (ImGui::CalcTextSize(name).x + ImGui::GetStyle().ItemSpacing.x + width <= available)
+                    ImGui::SameLine();
+                drawRightAlignedText(progress, width);
+            }
+        }
+        return;
+    }
+
+    ImGui::Indent(12.0f * scale);
+    for (int index = 0; index < static_cast<int>(components.size()); ++index)
+    {
+        const bool active = state == StepState::ACTIVE && index == component;
+        const bool ready = launcher.m_runtimeReady[index];
+        const char* status = ready ? "runtime.ready" : "flow.pending";
+        if (failed && index == component)
+            status = "runtime.failed";
+        if (active)
+        {
+            switch (launcher.m_runtimePhase)
+            {
+            case RuntimePhase::DOWNLOADING:
+                status = launcher.m_downloadPaused ? "runtime.paused" : "runtime.downloading";
+                break;
+            case RuntimePhase::VERIFYING: status = "runtime.verifying"; break;
+            case RuntimePhase::EXTRACTING: status = "runtime.extracting"; break;
+            default: status = "flow.pending"; break;
+            }
+        }
+        char percentage[24]{};
+        const float progress = launcher.m_progress[index];
+        if (active && downloading && progress >= 0.0f)
+            std::snprintf(percentage, sizeof(percentage), " (%.2f%%)", progress * 100.0f);
+        const std::string details = std::string(g_localization.get(status)) + percentage;
+        const char* name = g_localization.get(components[index]);
+        const float available = ImGui::GetContentRegionAvail().x;
+        const float width = ImGui::CalcTextSize(details.c_str()).x;
+        ImGui::TextWrapped("%s", name);
+        if (ImGui::CalcTextSize(name).x + ImGui::GetStyle().ItemSpacing.x + width <= available)
+            ImGui::SameLine();
+        drawRightAlignedText(details.c_str(), width);
+        if (active && downloading)
+        {
+            const float height = 4.0f * scale;
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, height * 0.5f);
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, IM_COL32(222, 166, 42, 255));
+            ImGui::ProgressBar(progress < 0.0f && !launcher.m_downloadPaused
+                ? -static_cast<float>(ImGui::GetTime()) : std::clamp(progress, 0.0f, 1.0f),
+                ImVec2(-1.0f, height), "");
+            ImGui::PopStyleColor();
+            ImGui::PopStyleVar(2);
+
+            const auto& stats = launcher.m_download;
+            const auto secondsLeft = launcher.m_downloadPaused ? -1.0 : stats.m_remainingSeconds;
+            const double speed = launcher.m_downloadPaused ? 0.0 : stats.m_bytesPerSecond;
+            char rate[32]{};
+            std::snprintf(rate, sizeof(rate), "%.2f %s", speed >= 1048576.0 ? speed / 1048576.0 : speed / 1024.0,
+                speed >= 1048576.0 ? "MiB/s" : "KiB/s");
+            const auto elapsed = formatLocalizedText("flow.elapsed", downloadTime(stats.m_elapsedSeconds).c_str());
+            const auto remaining = formatLocalizedText("flow.remaining", downloadTime(secondsLeft).c_str());
+            const auto metrics = std::string(rate) + "    " + elapsed + "    " + remaining;
+            const float metricsWidth = ImGui::CalcTextSize(metrics.c_str()).x;
+            if (metricsWidth <= ImGui::GetContentRegionAvail().x)
+                drawRightAlignedText(metrics.c_str(), metricsWidth);
+            else
+                for (const char* metric : {static_cast<const char*>(rate), elapsed.c_str(), remaining.c_str()})
+                    drawRightAlignedText(metric, ImGui::CalcTextSize(metric).x);
+        }
+        ImGui::Spacing();
+    }
+    ImGui::Unindent(12.0f * scale);
+}
+
+static auto drawGameStep(Launcher& launcher, LauncherView& view, const GameStep& step, const char* label,
+    const bool& installFlow, const bool& installed, const float& scale, float& previousIconBottom) -> bool
+{
+    auto state = gameStepState(launcher, step);
+    const auto update = gameStepState(launcher, GameStep::UPDATE);
+    // 初次安装后的首次启动继续显示安装流程，预检结果归到运行步骤。
+    if (step == GameStep::SESSION && installFlow && state == StepState::WAITING &&
+        (update == StepState::ACTIVE || update == StepState::FAILED))
+        state = update;
+    const bool stopping = launcher.m_process.stopping();
+    const float rowHeight = std::max(ImGui::GetTextLineHeight(), 22.0f * scale);
+    const float radius = 9.0f * scale;
+    const auto position = ImGui::GetCursorScreenPos();
+    const ImVec2 center(position.x + radius, position.y + rowHeight * 0.5f);
+    if (previousIconBottom > 0.0f)
+        ImGui::GetWindowDrawList()->AddLine(ImVec2(center.x, previousIconBottom),
+            ImVec2(center.x, center.y - radius - 3.0f * scale), IM_COL32(136, 147, 162, 100), scale);
+    previousIconBottom = center.y + radius + 3.0f * scale;
+    drawStepIcon(state, center, radius,
+        step == GameStep::RUNTIME && launcher.m_downloadPaused, scale);
+    ImGui::Dummy(ImVec2(radius * 2.0f, rowHeight));
+    ImGui::SameLine();
+    ImGui::BeginGroup();
+    if (step == GameStep::SESSION)
+    {
+        if (state == StepState::ACTIVE && launcher.m_status == "game.running")
+            label = "game.running";
+        else if (state == StepState::ACTIVE && launcher.m_status == "game.launching")
+            label = "game.launching";
+        else if (state == StepState::COMPLETE)
+            label = "game.exited";
+    }
+    if (step == GameStep::RUNTIME)
+        drawRuntimeTree(launcher, view, state, label, scale);
+    else if (state == StepState::WAITING)
+        ImGui::TextDisabled("%s", g_localization.get(label));
+    else
+        ImGui::TextUnformatted(g_localization.get(label));
+
+    bool statusShown = false;
+    if (state == StepState::FAILED)
+    {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.88f, 0.29f, 0.29f, 1.0f));
+        ImGui::TextWrapped("%s", statusText(launcher).c_str());
+        ImGui::PopStyleColor();
+        statusShown = true;
+    }
+    else if (step == GameStep::PACKAGE && !launcher.m_installer.empty())
+    {
+        ImGui::TextWrapped("%s", launcher.m_installer.filename().c_str());
+    }
+    else if (step == GameStep::RUNTIME && installed && state == StepState::WAITING)
+    {
+        ImGui::TextDisabled("%s", g_localization.get("flow.runtime_missing"));
+    }
+    else if (state == StepState::ACTIVE && step != GameStep::UPDATE && step != GameStep::PACKAGE && step != GameStep::RUNTIME)
+    {
+        if (stopping || step != GameStep::SESSION || launcher.m_checkingUpdate)
+            ImGui::TextWrapped("%s", stopping ? g_localization.get(step == GameStep::INSTALL
+                ? "game.install_stopping" : "game.session_stopping") : statusText(launcher).c_str());
+        statusShown = true;
+    }
+    else if (step == GameStep::UPDATE && state == StepState::ACTIVE && stopping)
+    {
+        ImGui::TextUnformatted(g_localization.get("game.session_stopping"));
+        statusShown = true;
+    }
+    ImGui::EndGroup();
+    ImGui::Spacing();
+    return statusShown;
 }
 
 auto drawLauncher(Launcher& launcher, WindowState& state, LauncherView& view, SDL_Window* window, ImFont* font, const float& scale) -> void
@@ -335,17 +494,33 @@ auto drawLauncher(Launcher& launcher, WindowState& state, LauncherView& view, SD
         selected.swap(state.m_selected);
     }
     if (dialogFailed)
+    {
         launcher.m_status = "game.select_failed";
-    if (!selected.empty())
+        launcher.m_statusDetail.clear();
+        if (!dialogSelectsGame)
+        {
+            if (launcher.m_installer.empty())
+                setGameStep(launcher, GameStep::PACKAGE, StepState::FAILED);
+            else
+                setGameStep(launcher, GameStep::PACKAGE, StepState::COMPLETE);
+        }
+    }
+    else if (!selected.empty())
     {
         if (dialogSelectsGame)
             setGameEntry(launcher, selected);
         else
         {
-            launcher.m_installer = selected;
+            setInstaller(launcher, selected);
             view.m_tab = 0;
-            launcher.m_status = "game.installer_selected";
         }
+    }
+    else if (!dialogOpen && gameStepState(launcher, GameStep::PACKAGE) == StepState::ACTIVE)
+    {
+        setGameStep(launcher, GameStep::PACKAGE,
+            launcher.m_installer.empty() ? StepState::WAITING : StepState::COMPLETE);
+        if (launcher.m_status == "game.select_failed" || launcher.m_status == "game.installer_invalid")
+            launcher.m_status.clear();
     }
 
     const auto* viewport = ImGui::GetMainViewport();
@@ -439,70 +614,76 @@ auto drawLauncher(Launcher& launcher, WindowState& state, LauncherView& view, SD
     const bool installing = !launcher.m_installer.empty();
     if (view.m_tab == 0)
     {
-        constexpr auto sectionFlags = ImGuiChildFlags_AlwaysUseWindowPadding;
-        const float spacing = ImGui::GetStyle().ItemSpacing.y;
-        const float sectionsHeight = ImGui::GetContentRegionAvail().y - spacing;
-        // 运行环境的内容高度在绘制后取得，下一帧用它分配客户端的剩余空间。
-        const float runtimeHeight = view.m_runtimeSectionHeight > 0.0f
-            ? view.m_runtimeSectionHeight : 156.0f * scale;
-        const float clientHeight = std::max(160.0f * scale, std::floor(sectionsHeight - runtimeHeight));
+        const bool installFlow = !installed || gameStepState(launcher, GameStep::INSTALL) == StepState::COMPLETE;
+        const auto selectInstaller = [&]() -> void
+        {
+            setGameStep(launcher, GameStep::PACKAGE, StepState::ACTIVE);
+            chooseInstaller(state, window);
+        };
         ImGui::PushFont(font, 21.0f + view.m_fontOffset);
-        ImGui::BeginChild("game-client", ImVec2(0.0f, clientHeight), sectionFlags);
+        ImGui::BeginChild("game-client", ImVec2(0.0f, 0.0f), ImGuiChildFlags_AlwaysUseWindowPadding);
         ImGui::PushFont(font, 24.0f + view.m_fontOffset);
         ImGui::TextUnformatted(g_localization.get("game.section"));
         ImGui::PopFont();
-        ImGui::TextWrapped("%s", installed ? launcher.m_game.c_str() : g_localization.get("game.missing"));
+        if (installed)
+            ImGui::TextWrapped("%s", launcher.m_game.c_str());
         ImGui::BeginDisabled(busy);
         if (ImGui::Button(g_localization.get("game.select")))
             chooseGameExecutable(state, window);
-        ImGui::EndDisabled();
         ImGui::SameLine();
-        ImGui::BeginDisabled(busy);
         if (ImGui::Button(g_localization.get("game.detect")))
         {
+            launcher.m_steps = {};
+            if (installing)
+                setGameStep(launcher, GameStep::PACKAGE, StepState::COMPLETE);
             refreshRuntimeStatus(launcher);
             if (!discoverInstalledGame(launcher))
                 launcher.m_status = "game.status_missing";
         }
+        if (!installed && installing)
+        {
+            ImGui::SameLine();
+            if (ImGui::Button(g_localization.get("game.change_installer")))
+                selectInstaller();
+        }
         ImGui::EndDisabled();
         ImGui::Spacing();
 
-        if (launcher.m_process.stopping())
-            ImGui::TextUnformatted(g_localization.get("game.session_stopping"));
-        else if (!launcher.m_status.empty())
-            ImGui::TextWrapped("%s", statusText(launcher).c_str());
-        else
-            ImGui::TextDisabled("%s", installed ? g_localization.get("game.ready") : g_localization.get("game.choose_installer"));
-        if (!installed && installing && !busy)
+        bool statusShown = false;
+        float previousIconBottom = 0.0f;
+        const auto draw = [&](const GameStep& step, const char* label) -> void
         {
-            ImGui::TextWrapped("%s", launcher.m_installer.filename().c_str());
-            if (ImGui::SmallButton(g_localization.get("game.change_installer")))
-                chooseInstaller(state, window);
+            statusShown |= drawGameStep(launcher, view, step, label, installFlow, installed, scale, previousIconBottom);
+        };
+        if (installFlow)
+        {
+            draw(GameStep::PACKAGE, "game.choose_package");
+            draw(GameStep::RUNTIME, "flow.install_runtime");
+            draw(GameStep::INSTALL, "flow.install_game");
         }
+        else
+        {
+            draw(GameStep::RUNTIME, "flow.check_runtime");
+            draw(GameStep::UPDATE, "flow.check_update");
+        }
+        draw(GameStep::SESSION, "flow.waiting_to_run");
 
-        ImGui::Spacing();
+        if (!statusShown && !isBusy(launcher) && !dialogOpen && !launcher.m_status.empty() &&
+            launcher.m_status != "game.ready" && launcher.m_status != "game.installer_selected" &&
+            launcher.m_status != "game.exited")
+            ImGui::TextWrapped("%s", statusText(launcher).c_str());
+
         const bool downloading = launcher.m_runtimePhase == RuntimePhase::DOWNLOADING;
         const bool canStop = launcher.m_process.active() && !launcher.m_process.stopping();
-        const char* component = g_localization.get(
-            launcher.m_runtimeComponent == 0 ? "runtime.proton" : "runtime.steam");
-        std::string action = installed ? g_localization.get("game.start") : installing ? g_localization.get("game.install") : g_localization.get("game.choose_package");
-        if (isBusy(launcher))
-        {
-            switch (launcher.m_runtimePhase)
-            {
-            case RuntimePhase::DOWNLOADING:
-                action = formatLocalizedText(launcher.m_downloadPaused ? "action.paused" : "action.downloading", component);
-                break;
-            case RuntimePhase::VERIFYING: action = formatLocalizedText("action.verifying", component); break;
-            case RuntimePhase::EXTRACTING: action = formatLocalizedText("action.extracting", component); break;
-            default: action = statusText(launcher); break;
-            }
-        }
-        else if (launcher.m_runtimePhase == RuntimePhase::FAILED)
-            action = formatLocalizedText("action.retry", action.c_str());
-
+        std::string action = g_localization.get(installed ? "game.start" : installing ? "game.install" : "game.choose_package");
         if (launcher.m_process.active())
-            action = g_localization.get(canStop ? "game.stop_session" : "game.session_stopping");
+            action = g_localization.get(launcher.m_installMode
+                ? (canStop ? "game.stop_install" : "game.install_stopping")
+                : (canStop ? "game.stop_session" : "game.session_stopping"));
+        else if (downloading)
+            action = g_localization.get(launcher.m_downloadPaused ? "flow.resume_download" : "flow.pause_download");
+        else if (isBusy(launcher))
+            action = g_localization.get("game.prepare");
 
         const float buttonWidth = std::max(190.0f * scale,
             ImGui::CalcTextSize(action.c_str()).x + ImGui::GetStyle().FramePadding.x * 2.0f);
@@ -528,20 +709,12 @@ auto drawLauncher(Launcher& launcher, WindowState& state, LauncherView& view, SD
             else if (installing)
                 start(launcher, launcher.m_installer, true);
             else
-                chooseInstaller(state, window);
+                selectInstaller();
         }
         ImGui::EndDisabled();
         ImGui::PopStyleColor(4);
         ImGui::EndChild();
 
-        ImGui::BeginChild("runtime-environment", ImVec2(0.0f, 0.0f),
-            sectionFlags | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysAutoResize);
-        ImGui::PushFont(font, 24.0f + view.m_fontOffset);
-        ImGui::TextUnformatted(g_localization.get("runtime.section"));
-        ImGui::PopFont();
-        drawRuntimeStatus(launcher, view.m_dayTheme, scale);
-        ImGui::EndChild();
-        view.m_runtimeSectionHeight = ImGui::GetItemRectSize().y;
         ImGui::PopFont();
     }
     else
@@ -645,7 +818,8 @@ auto drawLauncher(Launcher& launcher, WindowState& state, LauncherView& view, SD
     ImGui::EndChild();
 
 
-    const auto stopPopup = localizedLabel("game.stop_session", "session-stop");
+    const char* stopAction = launcher.m_installMode ? "game.stop_install" : "game.stop_session";
+    const auto stopPopup = localizedLabel(stopAction, "session-stop");
     if (view.m_showStopSessionPopup || state.m_openExitSessionPopup)
     {
         state.m_showExitSessionPopup = state.m_openExitSessionPopup;
@@ -655,15 +829,15 @@ auto drawLauncher(Launcher& launcher, WindowState& state, LauncherView& view, SD
     }
     if (ImGui::BeginPopupModal(stopPopup.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize))
     {
-        ImGui::TextUnformatted(g_localization.get(state.m_showExitSessionPopup
-            ? "dialog.session.exit" : "dialog.session.stop"));
+        ImGui::TextWrapped("%s", g_localization.get(launcher.m_installMode ? "dialog.install.stop" :
+            state.m_showExitSessionPopup ? "dialog.session.exit" : "dialog.session.stop"));
         if (ImGui::Button(g_localization.get("dialog.cancel")))
         {
             state.m_showExitSessionPopup = false;
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
-        if (ImGui::Button(g_localization.get("game.stop_session")))
+        if (ImGui::Button(g_localization.get(stopAction)))
         {
             state.m_exitAfterSession = state.m_showExitSessionPopup;
             state.m_showExitSessionPopup = false;

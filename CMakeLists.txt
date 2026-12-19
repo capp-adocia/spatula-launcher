@@ -4,6 +4,8 @@ project(spatula_launcher VERSION 0.1.0 LANGUAGES C CXX)
 
 find_package(OpenGL REQUIRED)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+find_package(LibArchive REQUIRED)
+find_package(ZLIB REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl>=7.81)
 find_package(Threads REQUIRED)
@@ -17,12 +19,13 @@ add_executable(spatula-launcher
     src/app/window.cpp
     src/launcher/launcher.cpp
     src/launcher/runtime_setup.cpp
+    src/launcher/update_check.cpp
     src/ui/launcher_view.cpp
 )
 target_compile_features(spatula-launcher PRIVATE cxx_std_20)
 target_compile_definitions(spatula-launcher PRIVATE SPATULA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 target_include_directories(spatula-launcher PRIVATE src third_party/SDL3/src/video/khronos)
-target_link_libraries(spatula-launcher PRIVATE spatula_imgui OpenGL::GL PkgConfig::CURL OpenSSL::Crypto Threads::Threads)
+target_link_libraries(spatula-launcher PRIVATE spatula_imgui OpenGL::GL PkgConfig::CURL OpenSSL::Crypto Threads::Threads LibArchive::LibArchive ZLIB::ZLIB)
 
 install(TARGETS spatula-launcher RUNTIME DESTINATION bin)
 install(FILES LICENSE DESTINATION share/doc/spatula-launcher)

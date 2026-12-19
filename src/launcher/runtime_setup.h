@@ -22,11 +22,19 @@ enum class RuntimePhase
     FAILED
 };
 
+struct DownloadStats
+{
+    double m_bytesPerSecond{};
+    double m_elapsedSeconds{};
+    double m_remainingSeconds{ -1.0 };
+};
+
 struct RuntimeProgress
 {
     int m_component{ -1 };
     RuntimePhase m_phase{ RuntimePhase::IDLE };
     float m_fraction{ -1.0f };
+    DownloadStats m_download;
     bool m_paused{ false };
     bool m_done{ false };
     std::string m_error;

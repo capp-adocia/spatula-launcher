@@ -65,11 +65,18 @@ auto runtimeReady(const fs::path& root, const int& component) -> bool
 
 struct DownloadContext
 {
+    using Clock = std::chrono::steady_clock;
     const std::stop_token& m_stop;
     const std::atomic_bool& m_pauseRequested;
     std::mutex& m_mutex;
     RuntimeProgress& m_progress;
     curl_off_t m_offset;
+    Clock::time_point m_started{};
+    Clock::time_point m_sampled{};
+    curl_off_t m_sampleBytes{};
+    double m_elapsed{};
+    double m_speed{};
+    curl_off_t m_packageSize{};
 };
 
 static auto updateProgress(void* data, curl_off_t total, curl_off_t received, curl_off_t, curl_off_t) -> int
@@ -77,13 +84,27 @@ static auto updateProgress(void* data, curl_off_t total, curl_off_t received, cu
     auto& context = *static_cast<DownloadContext*>(data);
     if (context.m_stop.stop_requested() || context.m_pauseRequested)
         return 1;
-    if (total > 0)
+    const auto now = DownloadContext::Clock::now();
+    const auto interval = std::chrono::duration<double>(now - context.m_sampled).count();
+    if (interval >= 0.5)
     {
-        const std::lock_guard lock(context.m_mutex);
-        const auto numerator = static_cast<double>(received) + context.m_offset;
-        context.m_progress.m_fraction = static_cast<float>(
-            std::clamp(numerator / (static_cast<double>(total) + context.m_offset), 0.0, 1.0));
+        const auto speed = static_cast<double>(received - context.m_sampleBytes) / interval;
+        context.m_speed = speed > 0.0 && context.m_speed > 0.0 ? context.m_speed * 0.65 + speed * 0.35
+            : std::max(0.0, speed);
+        context.m_sampled = now;
+        context.m_sampleBytes = received;
     }
+    const auto fullSize = static_cast<double>(total > 0 ? total + context.m_offset : context.m_packageSize);
+    const auto downloaded = static_cast<double>(received) + context.m_offset;
+    const std::lock_guard lock(context.m_mutex);
+    auto& stats = context.m_progress.m_download;
+    stats.m_elapsedSeconds = context.m_elapsed + std::chrono::duration<double>(now - context.m_started).count();
+    stats.m_bytesPerSecond = context.m_speed;
+    stats.m_remainingSeconds = fullSize > 0.0 && context.m_speed > 0.0
+        ? std::max(0.0, fullSize - downloaded) / context.m_speed : -1.0;
+    if (fullSize > 0.0)
+        context.m_progress.m_fraction = static_cast<float>(
+            std::clamp(downloaded / fullSize, 0.0, 1.0));
     return 0;
 }
 
@@ -110,7 +131,7 @@ static auto downloadOnce(const RuntimePackage& package, const fs::path& partial,
 
     curl_easy_setopt(curl.get(), CURLOPT_URL, package.m_url);
     curl_easy_setopt(curl.get(), CURLOPT_FOLLOWLOCATION, 1L);
-    // Ubuntu 22.04 的 libcurl 7.81 通过位掩码限制下载和重定向协议。
+    // Ubuntu 22.04的libcurl 7.81通过位掩码限制下载和重定向协议。
 #if LIBCURL_VERSION_NUM >= 0x075500
     const auto protocolStatus = curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS_STR, "https");
     const auto redirectStatus = curl_easy_setopt(curl.get(), CURLOPT_REDIR_PROTOCOLS_STR, "https");
@@ -134,7 +155,17 @@ static auto downloadOnce(const RuntimePackage& package, const fs::path& partial,
     curl_easy_setopt(curl.get(), CURLOPT_XFERINFOFUNCTION, updateProgress);
     curl_easy_setopt(curl.get(), CURLOPT_XFERINFODATA, &context);
 
+    // 续传时重新采样速度，累计本次任务的下载耗时，暂停时间不计入。
+    context.m_started = context.m_sampled = DownloadContext::Clock::now();
+    context.m_sampleBytes = 0;
+    context.m_speed = 0.0;
+    context.m_packageSize = package.m_size;
     const auto result = curl_easy_perform(curl.get());
+    context.m_elapsed += std::chrono::duration<double>(DownloadContext::Clock::now() - context.m_started).count();
+    {
+        const std::lock_guard lock(context.m_mutex);
+        context.m_progress.m_download = {0.0, context.m_elapsed, -1.0};
+    }
     long responseCode = 0;
     curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &responseCode);
     if (responseCode == 416 && context.m_offset > 0)
@@ -287,11 +318,13 @@ auto RuntimeSetup::prepare(const std::stop_token& stop, const fs::path& root) ->
             {
                 const std::lock_guard guard(m_mutex);
                 m_progress.m_component = index;
+                m_progress.m_phase = RuntimePhase::DOWNLOADING;
+                m_progress.m_fraction = -1.0f;
+                m_progress.m_download = {};
             }
             const auto& package = g_packages[index];
             const auto partial = root / package.m_partial;
             DownloadContext download{ stop, m_pauseRequested, m_mutex, m_progress, 0 };
-            update(RuntimePhase::DOWNLOADING, -1.0f);
             int attempts = 0;
             for (;;)
             {

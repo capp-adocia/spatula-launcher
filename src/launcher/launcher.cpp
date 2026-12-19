@@ -11,6 +11,20 @@
 
 namespace spatula
 {
+auto gameStepState(const Launcher& launcher, const GameStep& step) -> StepState
+{
+    const auto state = launcher.m_steps[static_cast<std::size_t>(step)];
+    if (step == GameStep::RUNTIME && (state == StepState::WAITING || state == StepState::COMPLETE) &&
+        (!launcher.m_game.empty() || state == StepState::COMPLETE))
+        return launcher.m_runtimeReady[0] && launcher.m_runtimeReady[1] ? StepState::COMPLETE : StepState::WAITING;
+    return state;
+}
+
+auto setGameStep(Launcher& launcher, const GameStep& step, const StepState& state) -> void
+{
+    launcher.m_steps[static_cast<std::size_t>(step)] = state;
+}
+
 auto refreshRuntimeStatus(Launcher& launcher) -> void
 {
     for (int index = 0; index < 2; ++index)
@@ -28,28 +42,69 @@ static auto resetRuntimePhase(Launcher& launcher) -> void
     launcher.m_runtimePhase = RuntimePhase::IDLE;
     launcher.m_downloadPaused = false;
     launcher.m_downloadCommandPending = false;
+    launcher.m_download = {};
 }
 
-auto start(Launcher& launcher, const std::filesystem::path& path, const bool& install) -> void
+static auto isExecutableFile(const std::filesystem::path& path) -> bool;
+
+auto setInstaller(Launcher& launcher, const std::filesystem::path& path) -> void
+{
+    launcher.m_statusDetail.clear();
+    if (!isExecutableFile(path))
+    {
+        launcher.m_steps = {};
+        if (!isExecutableFile(launcher.m_installer))
+            launcher.m_installer.clear();
+        setGameStep(launcher, GameStep::PACKAGE,
+            launcher.m_installer.empty() ? StepState::FAILED : StepState::COMPLETE);
+        launcher.m_status = "game.installer_invalid";
+        return;
+    }
+    launcher.m_installer = path;
+    launcher.m_steps = {};
+    setGameStep(launcher, GameStep::PACKAGE, StepState::COMPLETE);
+    launcher.m_status = "game.installer_selected";
+}
+
+auto start(Launcher& launcher, const std::filesystem::path& path, const bool& install,
+    const bool& uninstall) -> void
 {
     if (isBusy(launcher))
         return;
 
+    launcher.m_statusDetail.clear();
+    if (!uninstall)
+    {
+        if (install)
+        {
+            launcher.m_steps = {};
+            setGameStep(launcher, GameStep::PACKAGE, StepState::COMPLETE);
+        }
+        setGameStep(launcher, GameStep::RUNTIME, StepState::WAITING);
+        setGameStep(launcher, GameStep::UPDATE, StepState::WAITING);
+        setGameStep(launcher, GameStep::SESSION, StepState::WAITING);
+    }
     std::error_code error;
     const auto exe = std::filesystem::absolute(path, error);
 
-    if (error || !std::filesystem::is_regular_file(exe, error))
+    if (error || !isExecutableFile(exe))
     {
-        launcher.m_status = "game.executable_invalid";
+        launcher.m_status = install ? "game.installer_invalid" : "game.executable_invalid";
+        if (install)
+            launcher.m_installer.clear();
+        if (!uninstall)
+            setGameStep(launcher, install ? GameStep::PACKAGE : GameStep::SESSION, StepState::FAILED);
         return;
     }
 
-    launcher.m_statusDetail.clear();
     launcher.m_installMode = install;
+    launcher.m_uninstalling = uninstall;
     launcher.m_progress = {-1.0f, -1.0f};
     resetRuntimePhase(launcher);
     launcher.m_pendingExecutable = exe;
     launcher.m_status = "game.prepare";
+    if (!uninstall)
+        setGameStep(launcher, GameStep::RUNTIME, StepState::ACTIVE);
     try
     {
         launcher.m_runtimeSetup.start(launcher.m_runtimeRoot);
@@ -59,6 +114,10 @@ auto start(Launcher& launcher, const std::filesystem::path& path, const bool& in
         launcher.m_pendingExecutable.clear();
         launcher.m_status = "runtime.setup_failed";
         launcher.m_statusDetail = failure.what();
+        if (!uninstall)
+            setGameStep(launcher, GameStep::RUNTIME, StepState::FAILED);
+        launcher.m_installMode = false;
+        launcher.m_uninstalling = false;
     }
 }
 
@@ -88,6 +147,8 @@ static auto isGameEntry(const std::filesystem::path& path) -> bool
 
 static auto rememberGame(Launcher& launcher, const std::filesystem::path& path) -> void
 {
+    if (launcher.m_game != path && !launcher.m_installMode)
+        launcher.m_steps = {};
     launcher.m_game = path;
     launcher.m_status = "game.ready";
     std::error_code error;
@@ -104,6 +165,7 @@ static auto rememberGame(Launcher& launcher, const std::filesystem::path& path) 
 
 auto setGameEntry(Launcher& launcher, const std::filesystem::path& path) -> bool
 {
+    launcher.m_statusDetail.clear();
     std::error_code error;
     const auto executable = std::filesystem::absolute(path, error);
     if (error || !isExecutableFile(executable))
@@ -112,6 +174,7 @@ auto setGameEntry(Launcher& launcher, const std::filesystem::path& path) -> bool
         return false;
     }
 
+    launcher.m_steps = {};
     rememberGame(launcher, executable);
     return true;
 }
@@ -152,6 +215,49 @@ auto discoverInstalledGame(Launcher& launcher) -> bool
     return true;
 }
 
+static auto launchPendingGame(Launcher& launcher) -> void
+{
+    const auto executable = std::exchange(launcher.m_pendingExecutable, {});
+    if (launcher.m_process.start(launcher.m_umu, executable, launcher.m_runtimeRoot,
+            launcher.m_graphicsMode, !launcher.m_installMode && !launcher.m_uninstalling, launcher.m_statusDetail))
+    {
+        launcher.m_status = launcher.m_uninstalling ? "game.uninstalling" :
+            launcher.m_installMode ? "game.installing" : "game.launching";
+        if (!launcher.m_uninstalling)
+            setGameStep(launcher, launcher.m_installMode ? GameStep::INSTALL : GameStep::SESSION, StepState::ACTIVE);
+        return;
+    }
+    launcher.m_status = "game.process_start_failed";
+    if (!launcher.m_uninstalling)
+        setGameStep(launcher, launcher.m_installMode ? GameStep::INSTALL : GameStep::SESSION, StepState::FAILED);
+    launcher.m_installMode = false;
+    launcher.m_uninstalling = false;
+}
+
+static auto findGameDirectory(const std::filesystem::path& executable) -> std::filesystem::path
+{
+    auto directory = executable.parent_path();
+    while (!directory.empty())
+    {
+        std::error_code error;
+        for (const auto& candidate : {directory, directory / "Game"})
+            if (std::filesystem::is_directory(candidate / "x64/package/gamefiles", error))
+                return candidate;
+        if (directory == directory.root_path())
+            break;
+        directory = directory.parent_path();
+    }
+    return {};
+}
+
+static auto resetAfterGameExit(Launcher& launcher) -> void
+{
+    setGameStep(launcher, GameStep::RUNTIME, StepState::WAITING);
+    setGameStep(launcher, GameStep::UPDATE, StepState::WAITING);
+    setGameStep(launcher, GameStep::SESSION, StepState::WAITING);
+    setGameStep(launcher, GameStep::INSTALL, StepState::WAITING);
+}
+
 auto pollProcess(Launcher& launcher) -> void
 {
     if (launcher.m_runtimeSetup.active())
@@ -165,33 +271,48 @@ auto pollProcess(Launcher& launcher) -> void
         launcher.m_runtimeComponent = progress.m_component;
         launcher.m_runtimePhase = progress.m_phase;
         launcher.m_downloadPaused = progress.m_paused;
+        launcher.m_download = progress.m_download;
         if (progress.m_component >= 0)
             launcher.m_progress[progress.m_component] = progress.m_fraction;
         if (!progress.m_done)
             return;
 
         launcher.m_runtimeSetup.stop();
-        const auto executable = std::exchange(launcher.m_pendingExecutable, {});
         if (!progress.m_error.empty())
         {
             launcher.m_status = "runtime.setup_failed";
             launcher.m_statusDetail = progress.m_error;
+            launcher.m_pendingExecutable.clear();
+            if (!launcher.m_uninstalling)
+                setGameStep(launcher, GameStep::RUNTIME, StepState::FAILED);
+            launcher.m_installMode = false;
+            launcher.m_uninstalling = false;
+            return;
         }
-        else
+
+        resetRuntimePhase(launcher);
+        if (!launcher.m_uninstalling)
+            setGameStep(launcher, GameStep::RUNTIME, StepState::COMPLETE);
+        if (!launcher.m_installMode && !launcher.m_uninstalling)
         {
-            resetRuntimePhase(launcher);
-            if (launcher.m_process.start(launcher.m_umu, executable, launcher.m_runtimeRoot,
-                    launcher.m_graphicsMode, !launcher.m_installMode && !launcher.m_uninstalling,
-                    launcher.m_statusDetail))
+            const auto game = findGameDirectory(launcher.m_pendingExecutable);
+            if (!game.empty())
             {
-                launcher.m_status = launcher.m_uninstalling ? "game.uninstalling" :
-                    launcher.m_installMode ? "game.installing" : "game.launching";
+                const auto gamePath = "runtime/prefix/drive_c/Program Files/jkchess/Game";
+                launcher.m_checkingUpdate = launcher.m_process.startUpdateCheck(game,
+                    launcher.m_dataDirectory / "spatula-launcher" / gamePath,
+                    launcher.m_dataDirectory / "jkchess-launcher" / gamePath, launcher.m_statusDetail);
+                launcher.m_status = launcher.m_checkingUpdate ? "game.checking_update" : "game.update_failed";
+                setGameStep(launcher, GameStep::UPDATE, launcher.m_checkingUpdate ? StepState::ACTIVE : StepState::FAILED);
+                if (!launcher.m_checkingUpdate)
+                    launcher.m_pendingExecutable.clear();
                 return;
             }
-            launcher.m_status = "game.process_start_failed";
+            setGameStep(launcher, GameStep::UPDATE, StepState::COMPLETE);
+            launchPendingGame(launcher);
+            return;
         }
-        launcher.m_installMode = false;
-        launcher.m_uninstalling = false;
+        launchPendingGame(launcher);
         return;
     }
 
@@ -205,21 +326,52 @@ auto pollProcess(Launcher& launcher) -> void
         if (count == 0)
             break;
         std::fwrite(buffer.data(), 1, count, stdout);
+        if (launcher.m_checkingUpdate && launcher.m_statusDetail.size() < 4096)
+            launcher.m_statusDetail.append(buffer.data(), std::min(count, 4096 - launcher.m_statusDetail.size()));
     }
     std::fflush(stdout);
 
     int exitCode = 0;
     if (!launcher.m_process.poll(exitCode))
+    {
+        if (!launcher.m_installMode && !launcher.m_uninstalling && !launcher.m_checkingUpdate &&
+            launcher.m_process.sawExecutable() && !launcher.m_process.stopping())
+            launcher.m_status = "game.running";
         return;
-    const bool stopped = launcher.m_process.stopping();
+    }
+    const bool stopped = launcher.m_process.stoppedByUser();
     launcher.m_process.reset();
+    if (std::exchange(launcher.m_checkingUpdate, false))
+    {
+        if (!stopped && (exitCode == 0 || exitCode == 2))
+        {
+            setGameStep(launcher, GameStep::UPDATE, StepState::COMPLETE);
+            launcher.m_statusDetail.clear();
+            launchPendingGame(launcher);
+        }
+        else
+        {
+            launcher.m_status = stopped ? "game.session_stopped" : "game.update_failed";
+            setGameStep(launcher, GameStep::UPDATE, stopped ? StepState::WAITING : StepState::FAILED);
+            launcher.m_pendingExecutable.clear();
+        }
+        return;
+    }
     refreshRuntimeStatus(launcher);
     if (stopped)
     {
-        launcher.m_uninstalling = false;
-        if (std::exchange(launcher.m_installMode, false))
-            discoverInstalledGame(launcher);
         launcher.m_status = "game.session_stopped";
+        if (launcher.m_installMode)
+        {
+            // 安装中断时，安装器可能已经写出了尚不能运行的客户端。
+            setGameStep(launcher, GameStep::INSTALL, StepState::WAITING);
+            launcher.m_installMode = false;
+            launcher.m_status = "game.install_cancelled";
+        }
+        else if (!std::exchange(launcher.m_uninstalling, false))
+        {
+            resetAfterGameExit(launcher);
+        }
         launcher.m_statusDetail.clear();
         return;
     }
@@ -236,6 +388,9 @@ auto pollProcess(Launcher& launcher) -> void
         }
 
         launcher.m_game.clear();
+        launcher.m_steps = {};
+        if (!launcher.m_installer.empty())
+            setGameStep(launcher, GameStep::PACKAGE, StepState::COMPLETE);
         std::error_code error;
         std::filesystem::remove(launcher.m_config, error);
         launcher.m_status = error ? "game.removed_entry_failed" : "game.uninstalled";
@@ -243,10 +398,19 @@ auto pollProcess(Launcher& launcher) -> void
     }
     if (launcher.m_installMode)
     {
+        const bool found = exitCode == 0 && discoverInstalledGame(launcher);
         launcher.m_installMode = false;
-        if (!discoverInstalledGame(launcher) && exitCode == 0)
+        setGameStep(launcher, GameStep::INSTALL, exitCode == 0 && found ? StepState::COMPLETE : StepState::FAILED);
+        if (exitCode == 0 && !found)
             launcher.m_status = "game.install_not_found";
+        else if (exitCode == 0 && launcher.m_status != "game.entry_save_failed")
+            launcher.m_status = "game.install_complete";
+        return;
     }
+    if (exitCode == 0)
+        resetAfterGameExit(launcher);
+    else
+        setGameStep(launcher, GameStep::SESSION, StepState::FAILED);
 }
 
 auto savePreference(const Launcher& launcher, const char* name, const char* value) -> void
@@ -270,8 +434,7 @@ auto uninstallGame(Launcher& launcher) -> void
     std::error_code error;
     if (isExecutableFile(launcher.m_game) && std::filesystem::is_regular_file(uninstaller, error))
     {
-        start(launcher, uninstaller, false);
-        launcher.m_uninstalling = isBusy(launcher);
+        start(launcher, uninstaller, false, true);
     }
     else
         launcher.m_status = "game.uninstaller_missing";
@@ -306,6 +469,7 @@ auto uninstallRuntime(Launcher& launcher) -> void
     }
     resetRuntimePhase(launcher);
     refreshRuntimeStatus(launcher);
+    setGameStep(launcher, GameStep::RUNTIME, StepState::WAITING);
     launcher.m_status = error ? "runtime.cleanup_failed" : "runtime.cleaned";
 }
 
@@ -322,6 +486,7 @@ auto initializeLauncher(Launcher& launcher, const std::filesystem::path& executa
         ? executableDirectory.parent_path() : executableDirectory;
     const auto installedUmu = binaryDirectory / "../lib/spatula-launcher/umu/umu-run";
     const auto dataDirectory = data / "spatula-launcher";
+    launcher.m_dataDirectory = data;
     launcher.m_runtimeRoot = dataDirectory / "runtime";
     const auto legacyRuntime = data / "jkchess-launcher/runtime";
     if (!std::filesystem::exists(launcher.m_runtimeRoot) && std::filesystem::is_directory(legacyRuntime))
@@ -366,6 +531,6 @@ auto initializeLauncher(Launcher& launcher, const std::filesystem::path& executa
         discoverInstalledGame(launcher);
 
     if (argument && !isGameEntry(argument))
-        launcher.m_installer = std::filesystem::absolute(argument);
+        setInstaller(launcher, std::filesystem::absolute(argument));
 }
 }

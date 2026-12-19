@@ -21,7 +21,9 @@ struct LauncherView
 {
     std::array<float, 3> m_buttonHover{};
     int m_tab{0};
-    float m_runtimeSectionHeight{ 0.0f };
+    bool m_runtimeExpanded{ false };
+    int m_runtimeTreeComponent{ -1 };
+    bool m_runtimeTreeFailed{ false };
     bool m_showStopSessionPopup{ false };
     bool m_showUninstallRuntimePopup{false};
     bool m_showUninstallGamePopup{false};
