@@ -2,11 +2,51 @@
 #include "window.h"
 
 #include <algorithm>
+#include <cmath>
+#include <vector>
 
 #include "core/localization.h"
 
 namespace spatula
 {
+struct IconPoint
+{
+    float m_x;
+    float m_y;
+};
+
+static auto fillIconPolygon(SDL_Surface* surface, const std::vector<IconPoint>& points,
+    const Uint32& color) -> void
+{
+    std::vector<float> intersections;
+    intersections.reserve(points.size());
+    for (int y = 0; y < surface->h; ++y)
+    {
+        intersections.clear();
+        const float scanline = y + 0.5f;
+        for (std::size_t index = 0; index < points.size(); ++index)
+        {
+            const auto& first = points[index];
+            const auto& second = points[(index + 1) % points.size()];
+            if ((first.m_y <= scanline && second.m_y > scanline) ||
+                (second.m_y <= scanline && first.m_y > scanline))
+                intersections.push_back(first.m_x +
+                    (scanline - first.m_y) * (second.m_x - first.m_x) / (second.m_y - first.m_y));
+        }
+        std::ranges::sort(intersections);
+        for (std::size_t index = 0; index + 1 < intersections.size(); index += 2)
+        {
+            const int left = std::max(0, static_cast<int>(std::ceil(intersections[index])));
+            const int right = std::min(surface->w, static_cast<int>(std::ceil(intersections[index + 1])));
+            if (right > left)
+            {
+                const SDL_Rect scan{ left, y, right - left, 1 };
+                SDL_FillSurfaceRect(surface, &scan, color);
+            }
+        }
+    }
+}
+
 auto selectFile(void* userdata, const char* const* files, int) -> void
 {
     auto& state = *static_cast<WindowState*>(userdata);
@@ -61,15 +101,33 @@ auto exitFromTray(void* userdata, SDL_TrayEntry*) -> void
 
 auto initializeTray(WindowState& state, SDL_Window* window, TrayContext& context) -> void
 {
-    auto* icon = SDL_CreateSurface(24, 24, SDL_PIXELFORMAT_RGBA32);
+    auto* icon = SDL_CreateSurface(32, 32, SDL_PIXELFORMAT_RGBA32);
     if (icon)
     {
-        const SDL_Rect handle{10, 3, 4, 11};
-        const SDL_Rect blade{5, 13, 14, 8};
-        const auto gold = SDL_MapSurfaceRGBA(icon, 236, 180, 78, 255);
         SDL_FillSurfaceRect(icon, nullptr, SDL_MapSurfaceRGBA(icon, 0, 0, 0, 0));
-        SDL_FillSurfaceRect(icon, &handle, gold);
-        SDL_FillSurfaceRect(icon, &blade, gold);
+        const auto outline = SDL_MapSurfaceRGBA(icon, 93, 55, 31, 255);
+        const auto gold = SDL_MapSurfaceRGBA(icon, 236, 180, 78, 255);
+        const auto highlight = SDL_MapSurfaceRGBA(icon, 255, 224, 153, 255);
+        const std::vector<IconPoint> handle{
+            {13, 13}, {19, 13}, {19, 25}, {22, 29}, {21, 31}, {11, 31}, {10, 29}, {13, 25}
+        };
+        const std::vector<IconPoint> blade{
+            {7, 3}, {25, 3}, {28, 6}, {27, 11}, {23, 15}, {18, 18}, {14, 18}, {9, 15}, {5, 11}, {4, 6}
+        };
+        const std::vector<IconPoint> bladeHighlight{
+            {9, 5}, {23, 5}, {25, 7}, {24, 10}, {21, 13}, {18, 15}, {14, 15}, {11, 13}, {8, 10}, {7, 7}
+        };
+
+        // 铲面朝上、手柄朝下，避免小尺寸下看起来像倒置的工具。
+        fillIconPolygon(icon, handle, outline);
+        const std::vector<IconPoint> innerHandle{
+            {14, 14}, {18, 14}, {18, 26}, {20, 29}, {19, 30}, {13, 30}, {12, 29}, {14, 26}
+        };
+        fillIconPolygon(icon, innerHandle, gold);
+        fillIconPolygon(icon, blade, outline);
+        fillIconPolygon(icon, bladeHighlight, gold);
+        const SDL_Rect glint{14, 6, 2, 7};
+        SDL_FillSurfaceRect(icon, &glint, highlight);
     }
     state.m_tray = SDL_CreateTray(icon, g_localization.get("app.title"));
     SDL_DestroySurface(icon);
