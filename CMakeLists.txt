@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.16)
-project(spatula_launcher VERSION 0.2.0 LANGUAGES C CXX)
+project(spatula_launcher VERSION 0.2.1 LANGUAGES C CXX)
 
 find_package(OpenGL REQUIRED)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
