@@ -222,7 +222,8 @@ static auto launchPendingGame(Launcher& launcher) -> void
             launcher.m_graphicsMode, !launcher.m_installMode && !launcher.m_uninstalling, launcher.m_statusDetail))
     {
         launcher.m_status = launcher.m_uninstalling ? "game.uninstalling" :
-            launcher.m_installMode ? "game.installing" : "game.launching";
+            launcher.m_installMode ? "game.installing" :
+            "game.launching";
         if (!launcher.m_uninstalling)
             setGameStep(launcher, launcher.m_installMode ? GameStep::INSTALL : GameStep::SESSION, StepState::ACTIVE);
         return;
@@ -232,6 +233,17 @@ static auto launchPendingGame(Launcher& launcher) -> void
         setGameStep(launcher, launcher.m_installMode ? GameStep::INSTALL : GameStep::SESSION, StepState::FAILED);
     launcher.m_installMode = false;
     launcher.m_uninstalling = false;
+}
+
+auto continueAfterUpdateWarning(Launcher& launcher) -> void
+{
+    if (isBusy(launcher) || launcher.m_status != "game.update_unresolved" ||
+        launcher.m_pendingExecutable.empty() || launcher.m_pendingExecutable != launcher.m_game)
+        return;
+
+    launcher.m_statusDetail.clear();
+    setGameStep(launcher, GameStep::UPDATE, StepState::WAITING);
+    launchPendingGame(launcher);
 }
 
 static auto findGameDirectory(const std::filesystem::path& executable) -> std::filesystem::path
@@ -336,7 +348,9 @@ auto pollProcess(Launcher& launcher) -> void
     {
         if (!launcher.m_installMode && !launcher.m_uninstalling && !launcher.m_checkingUpdate &&
             launcher.m_process.sawExecutable() && !launcher.m_process.stopping())
+        {
             launcher.m_status = "game.running";
+        }
         return;
     }
     const bool stopped = launcher.m_process.stoppedByUser();
@@ -351,9 +365,11 @@ auto pollProcess(Launcher& launcher) -> void
         }
         else
         {
-            launcher.m_status = stopped ? "game.session_stopped" : "game.update_failed";
+            launcher.m_status = stopped ? "game.session_stopped" :
+                exitCode == 3 ? "game.update_unresolved" : "game.update_failed";
             setGameStep(launcher, GameStep::UPDATE, stopped ? StepState::WAITING : StepState::FAILED);
-            launcher.m_pendingExecutable.clear();
+            if (stopped || exitCode != 3)
+                launcher.m_pendingExecutable.clear();
         }
         return;
     }

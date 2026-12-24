@@ -3,11 +3,12 @@
 
 #include <archive.h>
 #include <archive_entry.h>
+#include <openssl/evp.h>
 #include <zlib.h>
 
 #include <algorithm>
 #include <array>
-#include <charconv>
+#include <cctype>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -27,16 +28,18 @@
 namespace spatula
 {
 namespace fs = std::filesystem;
-using Entries = std::map<std::string, unsigned long>;
+using Entries = std::map<std::string, std::string>;
 constexpr std::size_t g_manifestLimit = 4 * 1024 * 1024;
+constexpr std::size_t g_officialListLimit = 256 * 1024 * 1024;
 
 struct UpdatePlan
 {
     std::string m_version;
     Entries m_entries;
+    bool m_official{false};
 };
 
-static auto fileCrc(const fs::path& path) -> std::optional<unsigned long>
+static auto fileChecksum(const fs::path& path, const std::size_t& length) -> std::optional<std::string>
 {
     std::error_code error;
     if (!fs::is_regular_file(path, error))
@@ -47,12 +50,41 @@ static auto fileCrc(const fs::path& path) -> std::optional<unsigned long>
     }
     std::ifstream input(path, std::ios::binary);
     std::array<unsigned char, 64 * 1024> buffer{};
-    unsigned long crc = 0;
+    if (length == 8)
+    {
+        unsigned long crc = 0;
+        while (input.read(reinterpret_cast<char*>(buffer.data()), buffer.size()) || input.gcount())
+            crc = crc32_z(crc, buffer.data(), static_cast<std::size_t>(input.gcount()));
+        if (!input.eof() || input.bad())
+            throw std::runtime_error("Cannot read " + path.string());
+        char value[9]{};
+        std::snprintf(value, sizeof(value), "%08lx", crc);
+        return std::string(value);
+    }
+
+    if (length != 32)
+        throw std::runtime_error("Unsupported update checksum length");
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> digest(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    if (!digest || EVP_DigestInit_ex(digest.get(), EVP_md5(), nullptr) != 1)
+        throw std::runtime_error("Cannot initialize update checksum");
     while (input.read(reinterpret_cast<char*>(buffer.data()), buffer.size()) || input.gcount())
-        crc = crc32_z(crc, buffer.data(), static_cast<std::size_t>(input.gcount()));
+        if (EVP_DigestUpdate(digest.get(), buffer.data(), static_cast<std::size_t>(input.gcount())) != 1)
+            throw std::runtime_error("Cannot calculate update checksum");
     if (!input.eof() || input.bad())
         throw std::runtime_error("Cannot read " + path.string());
-    return crc;
+    std::array<unsigned char, EVP_MAX_MD_SIZE> result{};
+    unsigned int resultLength = 0;
+    if (EVP_DigestFinal_ex(digest.get(), result.data(), &resultLength) != 1)
+        throw std::runtime_error("Cannot finish update checksum");
+    constexpr char hex[] = "0123456789abcdef";
+    std::string value;
+    value.reserve(resultLength * 2);
+    for (unsigned int index = 0; index < resultLength; ++index)
+    {
+        value += hex[result[index] >> 4];
+        value += hex[result[index] & 15];
+    }
+    return value;
 }
 
 static auto resourcePath(const fs::path& root, const std::string& name) -> fs::path
@@ -93,10 +125,11 @@ static auto parseEntries(std::istream& input) -> Entries
             throw std::runtime_error("Unrecognized diff.txt entry");
         auto name = match[1].str();
         std::replace(name.begin(), name.end(), '\\', '/');
-        const auto value = match[2].str();
-        unsigned long crc{};
-        std::from_chars(value.data(), value.data() + value.size(), crc, 16);
-        if (!entries.emplace(name, crc).second)
+        auto value = match[2].str();
+        std::transform(value.begin(), value.end(), value.begin(), [](const char character) {
+            return static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+        });
+        if (!entries.emplace(name, value).second)
             throw std::runtime_error("Duplicate update file: " + name);
     }
     return entries;
@@ -157,9 +190,118 @@ struct TemporaryFile
     }
 };
 
-static auto findPlan(const fs::path& packages, const fs::path& cache, const unsigned long& versionCrc)
+static auto readBinaryFile(const fs::path& path) -> std::vector<unsigned char>
+{
+    std::error_code error;
+    const auto size = fs::file_size(path, error);
+    if (error || size > g_officialListLimit)
+        throw std::runtime_error("Unexpected official update list size");
+    std::ifstream input(path, std::ios::binary);
+    if (!input)
+        throw std::runtime_error("Cannot open official update list");
+    std::vector<unsigned char> data(static_cast<std::size_t>(size));
+    input.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    if (!input || input.gcount() != static_cast<std::streamsize>(data.size()))
+        throw std::runtime_error("Cannot read official update list");
+    return data;
+}
+
+static auto readTextFile(const fs::path& path, const std::size_t& limit) -> std::string
+{
+    std::ifstream input(path, std::ios::binary);
+    if (!input)
+        throw std::runtime_error("Cannot open official update list");
+    std::string text(limit + 1, '\0');
+    input.read(text.data(), static_cast<std::streamsize>(text.size()));
+    if (input.gcount() > static_cast<std::streamsize>(limit))
+        throw std::runtime_error("Official update list is too large");
+    text.resize(static_cast<std::size_t>(input.gcount()));
+    return text;
+}
+
+static auto parseOfficialChecksums(const std::vector<unsigned char>& data) -> Entries
+{
+    // 官方清单由12字节头和300字节定长记录组成，第二组记录保存更新后的MD5。
+    Entries entries;
+    if (data.size() < 12 || (data.size() - 12) % 300 != 0)
+        throw std::runtime_error("Unsupported official update list format");
+    for (std::size_t offset = 12; offset + 288 <= data.size(); offset += 300)
+    {
+        const auto* pathBegin = data.data() + offset;
+        const auto* pathEnd = std::find(pathBegin, data.data() + offset + 256, 0);
+        if (pathEnd == data.data() + offset + 256)
+            continue;
+        const auto* digest = data.data() + offset + 256;
+        bool valid = true;
+        for (int index = 0; index < 32; ++index)
+            if (!std::isxdigit(digest[index]))
+                valid = false;
+        if (!valid || pathEnd == pathBegin)
+            continue;
+        std::string path(reinterpret_cast<const char*>(pathBegin),
+            static_cast<std::size_t>(pathEnd - pathBegin));
+        std::replace(path.begin(), path.end(), '\\', '/');
+        const auto [entry, inserted] = entries.emplace(path,
+            std::string(reinterpret_cast<const char*>(digest), 32));
+        if (!inserted && entry->second != std::string(reinterpret_cast<const char*>(digest), 32))
+            throw std::runtime_error("Conflicting official checksums for " + path);
+    }
+    return entries;
+}
+
+static auto findOfficialPlan(const fs::path& overlay) -> std::optional<UpdatePlan>
+{
+    const auto directory = overlay / "JKDolphinConfig";
+    const auto diffPath = directory / "apollo_reslist.flist.diff";
+    const auto listPath = directory / "apollo_reslist.flist";
+    const bool hasDiff = fs::is_regular_file(diffPath);
+    const bool hasList = fs::is_regular_file(listPath);
+    if (!hasDiff && !hasList)
+        return {};
+    if (!hasDiff || !hasList)
+        throw std::runtime_error("Official update list is incomplete");
+
+    const auto list = readBinaryFile(listPath);
+    const auto checksums = parseOfficialChecksums(list);
+    const auto diff = readTextFile(diffPath, g_manifestLimit);
+    Entries entries;
+    std::istringstream input(diff);
+    std::string line;
+    while (std::getline(input, line))
+    {
+        if (line.size() > 4096)
+            throw std::runtime_error("Official update entry is too long");
+        if (line.starts_with("\xef\xbb\xbf"))
+            line.erase(0, 3);
+        const auto end = line.find_last_not_of(" \t\r");
+        if (end == std::string::npos)
+            continue;
+        line.erase(end + 1);
+        line.erase(0, line.find_first_not_of(" \t"));
+        std::replace(line.begin(), line.end(), '\\', '/');
+        const auto checksum = checksums.find(line);
+        if (checksum == checksums.end())
+            throw std::runtime_error("Official update list has no checksum for " + line);
+        if (!entries.emplace(line, checksum->second).second)
+            throw std::runtime_error("Duplicate official update file: " + line);
+    }
+    if (entries.empty())
+        throw std::runtime_error("Official update list contains no changed resources");
+
+    // 版本文件仅用于匹配清单，资源是否同步由差分路径逐项检查。
+    const auto version = checksums.find("version.ini");
+    if (version == checksums.end() || fileChecksum(overlay / "version.ini", 32) != version->second)
+        throw std::runtime_error("Official update list does not match the current version.ini");
+    entries.erase("version.ini");
+    return UpdatePlan{ "official-resource-list", std::move(entries), true };
+}
+
+static auto findPlan(const fs::path& packages, const fs::path& overlay, const fs::path& cache,
+    const std::string& versionCrc)
     -> std::optional<UpdatePlan>
 {
+    if (const auto official = findOfficialPlan(overlay))
+        return official;
     static const std::regex packageName(
         R"(StandaloneWindows64_[0-9]+(?:\.[0-9]+){3}_[0-9]+(?:\.[0-9]+){3}__([0-9]+(?:\.[0-9]+){3})\.zip)");
     std::optional<UpdatePlan> plan;
@@ -234,21 +376,31 @@ static auto findPlan(const fs::path& packages, const fs::path& cache, const unsi
     return {};
 }
 
-static auto repair(const fs::path& target, const std::string& name, const unsigned long& expected,
-    const std::vector<fs::path>& roots, const fs::path& version, const unsigned long& versionCrc) -> bool
+static auto copyResource(const fs::path& source, const fs::path& target, const std::string& expected,
+    const fs::path& version, const std::string& versionCrc, const bool& onlyMissing) -> void
+{
+    fs::create_directories(target.parent_path());
+    TemporaryFile temporary(target.parent_path());
+    fs::copy_file(source, temporary.m_path, fs::copy_options::overwrite_existing);
+    if (fileChecksum(temporary.m_path, expected.size()) != expected ||
+        fileChecksum(version, versionCrc.size()) != versionCrc)
+        throw std::runtime_error("Version or repair source changed while copying " + target.string());
+    if (onlyMissing)
+        fs::create_hard_link(temporary.m_path, target);
+    else
+        fs::rename(temporary.m_path, target);
+}
+
+static auto repair(const fs::path& target, const std::string& name, const std::string& expected,
+    const std::vector<fs::path>& roots, const fs::path& version, const std::string& versionCrc) -> bool
 {
     for (const auto& root : roots)
     {
         const auto source = resourcePath(root, name);
-        if (source == target || fileCrc(source) != expected)
+        if (source == target || fileChecksum(source, expected.size()) != expected)
             continue;
-        fs::create_directories(target.parent_path());
-        TemporaryFile temporary(target.parent_path());
-        fs::copy_file(source, temporary.m_path, fs::copy_options::overwrite_existing);
-        if (fileCrc(temporary.m_path) != expected || fileCrc(version) != versionCrc)
-            throw std::runtime_error("Version or repair source changed while copying " + name);
-        fs::rename(temporary.m_path, target);
-        return fileCrc(target) == expected;
+        copyResource(source, target, expected, version, versionCrc, false);
+        return fileChecksum(target, expected.size()) == expected;
     }
     return false;
 }
@@ -271,15 +423,16 @@ auto runUpdateCheck(const int& argc, char** argv) -> int
             throw std::runtime_error("Cannot lock the update directory");
 
         const auto version = overlay / "version.ini";
-        const auto versionCrc = fileCrc(version);
+        const auto versionCrc = fileChecksum(version, 8);
         if (!versionCrc)
             return 2;
-        const auto plan = findPlan(files / "PufferVersionUpdate/dolphin_diff",
+        const auto plan = findPlan(files / "PufferVersionUpdate/dolphin_diff", overlay,
             overlay / "game-update-check.manifest", *versionCrc);
         if (!plan)
             return 2;
 
-        std::vector<fs::path> roots{fs::weakly_canonical(game / "jkchess_hd_Data/StreamingAssets")};
+        const auto streaming = fs::weakly_canonical(game / "jkchess_hd_Data/StreamingAssets");
+        std::vector<fs::path> roots{streaming};
         for (int index = 3; index < argc; ++index)
         {
             const fs::path donor(argv[index]);
@@ -292,23 +445,43 @@ auto runUpdateCheck(const int& argc, char** argv) -> int
 
         std::vector<std::string> remaining;
         std::size_t repaired = 0;
+        std::size_t fallback = 0;
         for (const auto& [name, expected] : plan->m_entries)
         {
             const auto target = resourcePath(overlay, name);
-            if (fileCrc(target) == expected)
+            const auto actual = fileChecksum(target, expected.size());
+            if (actual == expected)
                 continue;
             if (repair(target, name, expected, roots, version, *versionCrc))
+            {
                 ++repaired;
-            else
-                remaining.push_back(name);
+                continue;
+            }
+            // 部分资源必须落在更新目录才能加载，同一安装的基础副本可作为回退。
+            if (plan->m_official && name.starts_with("AssetBundles/Windows/") && name.ends_with(".unity3d"))
+            {
+                const auto source = resourcePath(streaming, name);
+                const auto local = fileChecksum(source, expected.size());
+                if (local && (!actual || actual == local) && fs::file_size(source) > 0)
+                {
+                    if (!actual)
+                    {
+                        copyResource(source, target, *local, version, *versionCrc, true);
+                        ++repaired;
+                    }
+                    ++fallback;
+                    continue;
+                }
+            }
+            remaining.push_back(name);
         }
-        if (fileCrc(version) != versionCrc)
+        if (fileChecksum(version, versionCrc->size()) != versionCrc)
             throw std::runtime_error("VersionUpdate/version.ini changed during the check");
-        std::printf("%s | checked %zu | repaired %zu | unresolved %zu\n",
-            plan->m_version.c_str(), plan->m_entries.size(), repaired, remaining.size());
+        std::printf("%s | checked %zu | repaired %zu | fallback %zu | unresolved %zu\n",
+            plan->m_version.c_str(), plan->m_entries.size(), repaired, fallback, remaining.size());
         for (const auto& name : remaining)
             std::puts(name.c_str());
-        return remaining.empty() ? 0 : 1;
+        return remaining.empty() ? 0 : 3;
     }
     catch (const std::exception& error)
     {

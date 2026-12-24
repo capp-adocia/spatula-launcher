@@ -36,7 +36,8 @@ static auto statusText(const Launcher& launcher) -> std::string
     if (launcher.m_status == "game.process_failed" || launcher.m_status == "game.process_start_failed" ||
         launcher.m_status == "runtime.setup_failed")
         return label + launcher.m_statusDetail;
-    if (launcher.m_status == "game.update_failed" && !launcher.m_statusDetail.empty())
+    if ((launcher.m_status == "game.update_failed" || launcher.m_status == "game.update_unresolved") &&
+        !launcher.m_statusDetail.empty())
         return label + "\n" + launcher.m_statusDetail;
     return label;
 }
@@ -431,6 +432,8 @@ static auto drawGameStep(Launcher& launcher, LauncherView& view, const GameStep&
     ImGui::Dummy(ImVec2(radius * 2.0f, rowHeight));
     ImGui::SameLine();
     ImGui::BeginGroup();
+    if (step == GameStep::UPDATE && state == StepState::ACTIVE && !stopping)
+        label = "game.checking_update";
     if (step == GameStep::SESSION)
     {
         if (state == StepState::ACTIVE && launcher.m_status == "game.running")
@@ -668,16 +671,22 @@ auto drawLauncher(Launcher& launcher, WindowState& state, LauncherView& view, SD
         }
         draw(GameStep::SESSION, "flow.waiting_to_run");
 
+        if (!busy && installed && launcher.m_status == "game.update_unresolved" &&
+            launcher.m_pendingExecutable == launcher.m_game &&
+            ImGui::Button(g_localization.get("game.update_continue")))
+            continueAfterUpdateWarning(launcher);
+
         if (!statusShown && !isBusy(launcher) && !dialogOpen && !launcher.m_status.empty() &&
             launcher.m_status != "game.ready" && launcher.m_status != "game.installer_selected" &&
             launcher.m_status != "game.exited")
             ImGui::TextWrapped("%s", statusText(launcher).c_str());
 
         const bool downloading = launcher.m_runtimePhase == RuntimePhase::DOWNLOADING;
-        const bool canStop = launcher.m_process.active() && !launcher.m_process.stopping();
+        const bool canStop = launcher.m_process.active() && !launcher.m_process.stopping() &&
+            !launcher.m_checkingUpdate;
         std::string action = g_localization.get(installed ? "game.start" : installing ? "game.install" : "game.choose_package");
         if (launcher.m_process.active())
-            action = g_localization.get(launcher.m_installMode
+            action = g_localization.get(launcher.m_checkingUpdate ? "game.checking_update" : launcher.m_installMode
                 ? (canStop ? "game.stop_install" : "game.install_stopping")
                 : (canStop ? "game.stop_session" : "game.session_stopping"));
         else if (downloading)

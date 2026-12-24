@@ -57,6 +57,7 @@ auto start(Launcher& launcher, const std::filesystem::path& path, const bool& in
 auto setDownloadPaused(Launcher& launcher, const bool& paused) -> void;
 auto refreshRuntimeStatus(Launcher& launcher) -> void;
 auto pollProcess(Launcher& launcher) -> void;
+auto continueAfterUpdateWarning(Launcher& launcher) -> void;
 auto uninstallGame(Launcher& launcher) -> void;
 auto uninstallRuntime(Launcher& launcher) -> void;
 auto savePreference(const Launcher& launcher, const char* name, const char* value) -> void;
