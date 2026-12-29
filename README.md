@@ -46,7 +46,10 @@ chmod +x start.sh
 ./start.sh run
 ```
 
-运行截图：
+
+> 运行截图：
+![启动器截图](assets/image/spatula-launcher.png)
+
 ![ubuntu22.04虚拟机运行时截图](assets/image/ubuntu22.04_vm_runtime.png)
 
 ## 关于
